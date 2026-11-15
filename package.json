@@ -39,6 +39,7 @@
     "broadcast:kids-distribution": "tsx workers/broadcast-kids-distribution.ts",
     "verify:kids-distribution-worker": "tsx scripts/verify-kids-distribution-worker.ts",
     "verify:reconcile-scope": "tsx scripts/verify-reconcile-scope.ts",
+    "verify:reconcile-provider-scope": "tsx scripts/verify-reconcile-provider-scope.ts",
     "verify:publication-stall": "tsx scripts/verify-publication-stall.ts",
     "publishing:calendar": "tsx workers/publishing-calendar.ts",
     "verify:publishing-calendar-worker": "tsx scripts/verify-publishing-calendar-worker.ts",

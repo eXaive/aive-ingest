@@ -72,6 +72,8 @@ jobs:
         run: npm run verify:kids-distribution-worker
       - name: verify:reconcile-scope
         run: npm run verify:reconcile-scope
+      - name: verify:reconcile-provider-scope
+        run: npm run verify:reconcile-provider-scope
       - name: verify:publication-stall
         run: npm run verify:publication-stall
       - name: verify:publishing-calendar-worker
