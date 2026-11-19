@@ -127,4 +127,13 @@ jobs:
         env:
           AIVE_INGEST_DATABASE_URL: ${{ secrets.AIVE_INGEST_DATABASE_URL }}
           DISCOVER_LIMIT: ${{ inputs.discover_limit }}
+          RUN_RECORD_PATH: ${{ runner.temp }}/run-record.json
         run: npx tsx workers/discover-mcp-servers.ts
+
+      # 2026-10-14..10-28: 15 green jobs, 0 finished sweeps. This step fails a green job whose scan_runs row is not
+      # closed or that wrote no record at all.
+      - name: Verify run record
+        env:
+          AIVE_INGEST_DATABASE_URL: ${{ secrets.AIVE_INGEST_DATABASE_URL }}
+          RUN_RECORD_PATH: ${{ runner.temp }}/run-record.json
+        run: npx tsx scripts/assert-run-record.ts

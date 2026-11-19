@@ -65,6 +65,8 @@ import {
   falseDriftClasses, tallyFalseDrift, tokenEstimate,
   type FalseDriftClasses,
 } from '../lib/mcp/schemaHash';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
+import { writeRunRecord } from '../lib/ingest/runRecord';
 // HostScheduler and Item are imported and used UNMODIFIED. Nothing in
 // discover-mcp-servers.ts is changed by this file.
 import { HostScheduler, type Item } from './discover-mcp-servers';
@@ -561,12 +563,32 @@ export interface Target { serverId: string; url: string; host: string }
  * source column, so the run is found by time window rather than by parsing a
  * free-text status string.
  */
-export async function loadTargets(): Promise<{ targets: Target[]; excluded: Record<string, number> }> {
+export async function loadTargets(): Promise<{ targets: Target[]; excluded: Record<string, number>; referenceSweepFinishedAt: string | null }> {
+  const ref = await q<{ finished_at: string | null }>(`
+    SELECT s.finished_at::text AS finished_at
+      FROM scan_runs s
+     WHERE s.finished_at IS NOT NULL
+       AND s.status ~ '^(ok|error) attempted=' AND s.status !~ ' SMOKE'
+       AND EXISTS (
+         SELECT 1 FROM mcp_endpoint_probes p
+          WHERE p.discover_status IS NOT NULL
+            AND p.probed_at BETWEEN s.started_at AND s.finished_at
+       )
+     ORDER BY s.finished_at DESC
+     LIMIT 1
+  `);
+  const referenceSweepFinishedAt = ref[0]?.finished_at ?? null;
   const rows = await q<{ endpoint_url: string; server_id: string; discover_status: string }>(`
     WITH run AS (
       SELECT s.started_at, s.finished_at
         FROM scan_runs s
        WHERE s.finished_at IS NOT NULL
+         -- DISCOVER'S OWN closed sweeps only (2026-11-19). "Any finished scan_run whose window holds discover rows"
+         -- picked a REGISTRY run (10:39Z) for 2026-10-19..10-28 because its window overlapped a hollow discover
+         -- sweep: 198 targets instead of ~3,200. Discover is the only worker that writes 'attempted=' statuses;
+         -- smoke runs and aborted ('failed ...') sweeps are never a reference. Read-only check 2026-11-19: on the
+         -- 20 normal days of the last 30 the pick is unchanged; it differs only on those 10 collapse days.
+         AND s.status ~ '^(ok|error) attempted=' AND s.status !~ ' SMOKE'
          AND EXISTS (
            SELECT 1 FROM mcp_endpoint_probes p
             WHERE p.discover_status IS NOT NULL
@@ -597,7 +619,7 @@ export async function loadTargets(): Promise<{ targets: Target[]; excluded: Reco
     try { host = new URL(r.endpoint_url).hostname.toLowerCase(); } catch { continue; }
     targets.push({ serverId: r.server_id, url: r.endpoint_url, host });
   }
-  return { targets, excluded };
+  return { targets, excluded, referenceSweepFinishedAt };
 }
 
 const TOOL_COLS = [
@@ -687,7 +709,22 @@ export async function persistCaptureAtomically(
  * main
  * ------------------------------------------------------------------------ */
 
+/* REFERENCE SWEEP AGE (2026-11-19). The target set is the newest FINISHED discover sweep. From 2026-10-14 to
+   10-28 every discover run died without finishing, so this collector silently kept using an older, much smaller
+   sweep: "COMPLETE" tool runs on 198 endpoints instead of ~3,200-4,700 (2026-10-19..10-28). The collection still
+   runs on a stale reference (those captures are real evidence), but the JOB is reported red and the reference age
+   is recorded, so a shrunken universe can never again read as a normal day. */
+export const REFERENCE_SWEEP_MAX_AGE_HOURS = 36;
+
+/** Pure: is the reference sweep too old to define today's universe? Unknown age counts as stale. */
+export function referenceSweepStale(finishedAt: string | null, nowMs: number, maxHours = REFERENCE_SWEEP_MAX_AGE_HOURS): boolean {
+  if (!finishedAt) return true;
+  const at = Date.parse(finishedAt);
+  return !Number.isFinite(at) || nowMs - at > maxHours * 3_600_000;
+}
+
 export async function collectMcpTools(): Promise<{
+  toolCollectionRunId: string; referenceSweepFinishedAt: string | null; referenceSweepStale: boolean;
   attempted: number; captures: number; tools: number; errors: number;
   byStatus: Record<string, number>; drift: ReturnType<typeof tallyFalseDrift>;
 }> {
@@ -749,6 +786,16 @@ export async function collectMcpTools(): Promise<{
   const deadlineAt = startedAt.getTime() + deadlineParsed.value * 60_000;
 
   const { targets: all, excluded } = initialSelection;
+  const referenceSweepFinishedAt = initialSelection.referenceSweepFinishedAt;
+  const staleReference = referenceSweepStale(referenceSweepFinishedAt, startedAt.getTime());
+  if (staleReference) {
+    // Deliberately NOT counted in `errors`: that would relabel the run CAPTURE_PERSISTENCE_FAILED and turn it PARTIAL,
+    // which drops genuine captures out of mcp_tool_change_evidence_captures (COMPLETE runs only). The run state keeps
+    // its existing meaning; the JOB goes red at the entrypoint and the watchdog reports REFERENCE_SWEEP_STALE.
+    console.log(`::error title=tools/list reference sweep stale::the newest finished discover sweep ended ${referenceSweepFinishedAt ?? 'NEVER'} (limit ${REFERENCE_SWEEP_MAX_AGE_HOURS}h); today's target set comes from it and may be shrunken. Collecting anyway; this run is red.`);
+  } else {
+    console.log(`[collect-mcp-tools] reference sweep finished ${referenceSweepFinishedAt}`);
+  }
 
   // THE DISCLOSURE PROMISE, ASSERTED. The page says tools/list goes only to
   // endpoints that answered without requiring a session. That is true by
@@ -1045,7 +1092,7 @@ export async function collectMcpTools(): Promise<{
 
   if (sweepError) throw sweepError;
   void truncatedCount;
-  return { attempted: seen, captures: capturesWritten, tools: toolsWritten, errors, byStatus, drift };
+  return { toolCollectionRunId: TOOL_COLLECTION_RUN_ID, referenceSweepFinishedAt, referenceSweepStale: staleReference, attempted: seen, captures: capturesWritten, tools: toolsWritten, errors, byStatus, drift };
   } catch (err) {
     // The run row already exists. Preserve a structured terminal record even
     // when selection, exclusions, configuration, or collector orchestration
@@ -1061,8 +1108,9 @@ export async function collectMcpTools(): Promise<{
 }
 
 if (require.main === module) {
-  collectMcpTools()
+  runWorkerMain('collect-mcp-tools', () => collectMcpTools())
     .then(async (r) => {
+      writeRunRecord({ worker: 'collect-mcp-tools', outcome: r.errors > 0 ? 'ERROR' : r.referenceSweepStale ? 'REFERENCE_SWEEP_STALE' : 'COMPLETE', toolCollectionRunId: r.toolCollectionRunId, referenceSweepFinishedAt: r.referenceSweepFinishedAt });
       await endIngestPool();
       // NO HOLLOW SUCCESS. Every outcome is a capture row, so zero captures means
       // the write path never worked.
@@ -1073,7 +1121,7 @@ if (require.main === module) {
         );
         process.exit(1);
       }
-      process.exit(r.errors > 0 ? 1 : 0);
+      process.exit(r.errors > 0 || r.referenceSweepStale ? 1 : 0);
     })
     .catch(async (e) => { console.error(e); await endIngestPool(); process.exit(1); });
 }

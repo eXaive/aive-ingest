@@ -28,6 +28,7 @@
 
 import { endIngestPool } from '../lib/ingest/db';
 import { runListCollector, type ListSpec } from '../lib/mcp/listCollector';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
 
 /**
  * BYTE-IDENTICAL to PROMPTS_USER_AGENT in eXaive/aive-platform
@@ -90,7 +91,7 @@ export async function collectMcpPrompts() {
 }
 
 if (require.main === module) {
-  collectMcpPrompts()
+  runWorkerMain('collect-mcp-prompts', () => collectMcpPrompts())
     .then(async (r) => {
       await endIngestPool();
       if (r.captures === 0) {

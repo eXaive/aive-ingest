@@ -109,6 +109,8 @@ import { guardedFetch, SsrfBlockedError } from '../lib/net/ssrfGuard';
 import {
   classifyException, classifyStatus, parseRetryAfter, type ErrorClass,
 } from '../lib/mcp/errorClass';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
+import { writeRunRecord } from '../lib/ingest/runRecord';
 
 // Points at the DISCLOSURE PAGE, not at this repo (changed 2026-08-10). An
 // operator who finds this string in an access log needs the page that says what
@@ -1033,7 +1035,7 @@ async function resolveProbeMethod(): Promise<{ value: 'POST' | null; note: strin
 
 // ── main ────────────────────────────────────────────────────────────────────
 export async function discoverMcpServers(): Promise<{
-  attempted: number; written: number; errors: number;
+  attempted: number; written: number; errors: number; scanRunId: string | null;
   byStatus: Record<string, number>; hostStats: ReturnType<HostScheduler['stats']>;
 }> {
   const startedAt = new Date();
@@ -1365,13 +1367,14 @@ export async function discoverMcpServers(): Promise<{
   console.log(`[discover-mcp-servers] status breakdown: ${statusStr || '(none)'}`);
   console.log(`[discover-mcp-servers] hosts=${hostStats.hosts} backed_off=${hostStats.hostsBackedOff} 429s=${hostStats.total429} worst_gap=${hostStats.worstGapMs}ms busiest=${hostStats.top.join(' ')}`);
 
-  return { attempted: done, written, errors, byStatus, hostStats };
+  return { attempted: done, written, errors, byStatus, hostStats, scanRunId: scanId };
 }
 
 // ── standalone runner (also the GHA workflow entrypoint) ────────────────────
 if (require.main === module) {
-  discoverMcpServers()
+  runWorkerMain('discover-mcp-servers', () => discoverMcpServers())
     .then(async (r) => {
+      writeRunRecord({ worker: 'discover-mcp-servers', outcome: r.errors > 0 ? 'ERROR' : 'COMPLETE', scanRunId: r.scanRunId, written: r.written });
       await endIngestPool();
       // NO HOLLOW SUCCESS. A completed sweep that wrote nothing is a failure,
       // not a quiet success: every outcome — including every error — is

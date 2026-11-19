@@ -146,6 +146,8 @@ const fakeDb = {
         { id: SRV_D, remotes: [{ url: 'https://byserver.fixture.invalid/mcp' }] },
       ];
     }
+    // 2026-11-19: loadTargets also reads when its reference sweep finished (REFERENCE_SWEEP_STALE). A fresh one here.
+    if (/SELECT s.finished_at::text AS finished_at/.test(text)) return [{ finished_at: new Date(Date.now() - 3_600_000).toISOString() }];
     if (/FROM mcp_endpoint_probes/.test(text) && /WITH run AS/.test(text)) {
       return [
         { endpoint_url: URL_OPEN,       server_id: SRV_A, discover_status: 'ok' },

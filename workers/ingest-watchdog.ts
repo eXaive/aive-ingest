@@ -49,6 +49,20 @@
  *      than SCAN_RUN_ABANDONED_HOURS after they started, within the last
  *      SCAN_RUN_LOOKBACK_DAYS (older ones are history, not a live fault).
  *
+ *  10. COVERAGE_LOW (2026-11-19) — distinct endpoints with a discover row in the last COVERAGE_WINDOW_HOURS
+ *      against the endpoints eligible now. 2026-10-14..10-28 discover runs were green with ~83% of rows written.
+ *  11. TARGET_COLLAPSE (2026-11-19) — the newest tools/list run's eligible set against the median of the runs
+ *      before it. 2026-10-19..10-28 runs were COMPLETE on 198 endpoints after ~3,200 the day before.
+ *  12. REFERENCE_SWEEP_STALE (2026-11-19) — age of the discover sweep the newest tools/list run took its targets
+ *      from, at the moment that run started.
+ *  13. OBSERVATION_STALE / OBSERVATION_DAY_MISSING (2026-11-19) — newest observation per kind (reachability,
+ *      discover, tools, resources, prompts), and either of the last two complete UTC days with no observation of
+ *      a kind (2026-11-09 and 2026-10-07 had no tools/list captures; the next green day hid both).
+ *   5 (amended 2026-11-19) — a resumable DAILY probe run (scheduled_for = UTC midnight) is legitimately RUNNING
+ *      across several invocations; it is judged on activity and on its UTC day, not on age since start.
+ *   3 (amended 2026-11-19) — one failed cache refresh is LATEST_CACHE_REFRESH_FAILED (no longer waits for 3).
+ *   9 (amended 2026-11-19) — open daily-run batch rows ('batch running ...') count as well.
+ *
  * Every breach carries an onset. Breaches whose onset falls inside
  * NEW_WITHIN_HOURS print as NEW, older ones as ONGOING, so a condition that
  * has been red for a week cannot hide a failure that started today.
@@ -80,6 +94,7 @@
 
 import { q, endIngestPool } from '../lib/ingest/db';
 import { parseLimit } from '../lib/ingest/parseLimit';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
 
 const DEFAULT_SOURCES = ['mcp-registry'];
 
@@ -212,7 +227,7 @@ export function judgeChangeLedger(latest: string | null | 'unreadable', nowMs: n
 
 /** Pure judgement of scan_runs still open past the abandon limit (rows already filtered to the lookback window). */
 export function judgeAbandonedScanRuns(rows: readonly { started_at: string; started_ms: string; status: string | null }[], nowMs: number, limitHours = SCAN_RUN_ABANDONED_HOURS): Breach | null {
-  const open = rows.filter((r) => r.status === 'running' && nowMs - Number(r.started_ms) > limitHours * HOUR_MS);
+  const open = rows.filter((r) => isOpenScanRunStatus(r.status) && nowMs - Number(r.started_ms) > limitHours * HOUR_MS);
   if (open.length === 0) return null;
   const oldest = open.reduce((a, b) => (Number(a.started_ms) <= Number(b.started_ms) ? a : b));
   return { source: 'scan-runs', kind: 'SCAN_RUNS_ABANDONED',
@@ -250,6 +265,108 @@ export function cacheFailureStreak(statuses: readonly (string | null)[]): number
 
 export function streakOnsetIndex(streak: number, threshold: number): number | null {
   return streak >= threshold ? streak - threshold : null;
+}
+
+// ── 2026-11-19 additions (MCP Phase 1B) ───────────────────────────────────────
+/** Discover coverage window: the daily sweep plus GitHub dispatch drift. */
+export const COVERAGE_WINDOW_HOURS = 30;
+export const COVERAGE_MIN_RATIO = 0.9;
+/** Newest tools/list eligible set below this share of the median of the previous runs = collapse. */
+export const TARGET_COLLAPSE_RATIO = 0.7;
+export const TARGET_COLLAPSE_HISTORY = 7;
+/** Matches collect-mcp-tools REFERENCE_SWEEP_MAX_AGE_HOURS. */
+export const REFERENCE_SWEEP_STALE_HOURS = 36;
+/** Daily kinds with up to ~10h dispatch drift. */
+export const OBSERVATION_STALE_HOURS = 36;
+/** A daily probe run with no stored row or batch activity for this long has stalled (continuation lost?). */
+export const PROBE_DAY_RUN_IDLE_HOURS = 6;
+/** A daily probe run still RUNNING this long after its UTC day ended was never closed. */
+export const PROBE_DAY_RUN_OVERDUE_HOURS = 6;
+
+/** Pure: coverage of one observation kind. Unknown denominators are breaches, never healthy. */
+export function judgeCoverage(label: string, observed: number | null, eligible: number | null, nowMs: number, minRatio = COVERAGE_MIN_RATIO): Breach | null {
+  if (observed === null || eligible === null || !Number.isFinite(observed) || !Number.isFinite(eligible)) {
+    return { source: `mcp-${label}`, kind: 'COVERAGE_UNREADABLE', detail: `${label} coverage could not be computed`, since: null };
+  }
+  if (eligible === 0) return { source: `mcp-${label}`, kind: 'COVERAGE_LOW', detail: `no eligible endpoints for ${label}: the denominator itself is empty`, since: null };
+  const ratio = observed / eligible;
+  if (ratio >= minRatio) return null;
+  return {
+    source: `mcp-${label}`, kind: 'COVERAGE_LOW',
+    detail: `${label}: ${observed} of ${eligible} eligible endpoints observed in the last ${COVERAGE_WINDOW_HOURS}h (${(ratio * 100).toFixed(1)}%, minimum ${(minRatio * 100).toFixed(0)}%)`,
+    since: isoAt(nowMs),
+  };
+}
+
+/** Pure: newest run's eligible set vs the median of the previous ones (input newest first). */
+export function judgeTargetCollapse(eligibleNewestFirst: readonly number[], startedNewest: string | null, ratio = TARGET_COLLAPSE_RATIO): Breach | null {
+  if (eligibleNewestFirst.length < 3) return null; // not enough history to call a collapse
+  const [newest, ...prev] = eligibleNewestFirst;
+  const sorted = [...prev.slice(0, TARGET_COLLAPSE_HISTORY)].sort((a, b) => a - b);
+  const median = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+  if (median <= 0 || newest >= ratio * median) return null;
+  return {
+    source: 'mcp-tools', kind: 'TARGET_COLLAPSE',
+    detail: `newest tools/list run targeted ${newest} endpoints against a median of ${median} over the previous ${sorted.length} runs (below ${(ratio * 100).toFixed(0)}%)`,
+    since: startedNewest,
+  };
+}
+
+/** Pure: was the newest tools/list run's reference sweep too old when it started? null finish = no sweep at all. */
+export function judgeReferenceSweep(toolRunStartedMs: number | null, referenceFinishedMs: number | null, maxHours = REFERENCE_SWEEP_STALE_HOURS): Breach | null {
+  if (toolRunStartedMs === null) return null;
+  if (referenceFinishedMs === null) return { source: 'mcp-tools', kind: 'REFERENCE_SWEEP_STALE', detail: 'the newest tools/list run had no finished discover sweep in the 14 days before it', since: isoAt(toolRunStartedMs) };
+  const age = (toolRunStartedMs - referenceFinishedMs) / HOUR_MS;
+  if (age <= maxHours) return null;
+  return {
+    source: 'mcp-tools', kind: 'REFERENCE_SWEEP_STALE',
+    detail: `the newest tools/list run took its targets from a discover sweep that finished ${age.toFixed(1)}h earlier (limit ${maxHours}h); its universe may be shrunken`,
+    since: isoAt(toolRunStartedMs),
+  };
+}
+
+/** Pure: freshness + missing UTC days for one observation kind. days = UTC dates (YYYY-MM-DD) that have data. */
+export function judgeObservationKind(kind: string, newestMs: number | null, days: ReadonlySet<string>, nowMs: number, staleHours = OBSERVATION_STALE_HOURS): Breach[] {
+  const out: Breach[] = [];
+  if (newestMs === null) out.push({ source: `mcp-${kind}`, kind: 'OBSERVATION_STALE', detail: `no ${kind} observation in the lookback window`, since: null });
+  else if (nowMs - newestMs > staleHours * HOUR_MS) {
+    out.push({ source: `mcp-${kind}`, kind: 'OBSERVATION_STALE', detail: `newest ${kind} observation is ${((nowMs - newestMs) / HOUR_MS).toFixed(1)}h old (limit ${staleHours}h)`, since: isoAt(newestMs + staleHours * HOUR_MS) });
+  }
+  const now = new Date(nowMs);
+  const todayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  for (const back of [1, 2]) {
+    const day = new Date(todayStart - back * 24 * HOUR_MS).toISOString().slice(0, 10);
+    if (!days.has(day)) {
+      out.push({ source: `mcp-${kind}`, kind: 'OBSERVATION_DAY_MISSING', detail: `no ${kind} observation at all on ${day} (UTC): that day is a coverage gap, not a day without change`, since: `${day}T23:59:59.999Z` });
+    }
+  }
+  return out;
+}
+
+export interface DayRunActivity { state: string; scheduledFor: string; lastActivityMs: number | null; startedMs: number }
+/** Pure: a resumable daily probe run. RUNNING is healthy while it is active and its day has not long ended. */
+export function judgeDayRun(run: DayRunActivity, nowMs: number): Breach | null {
+  if (run.state !== 'RUNNING') return null; // terminal states are judged by judgeCollectionRun
+  const dayEnd = Date.parse(run.scheduledFor) + 24 * HOUR_MS;
+  if (Number.isFinite(dayEnd) && nowMs - dayEnd > PROBE_DAY_RUN_OVERDUE_HOURS * HOUR_MS) {
+    return { source: 'mcp-probes', kind: 'PROBE_DAY_RUN_OVERDUE', detail: `the daily probe run for ${run.scheduledFor.slice(0, 10)} is still RUNNING ${((nowMs - dayEnd) / HOUR_MS).toFixed(1)}h after its UTC day ended (no later invocation closed it)`, since: isoAt(dayEnd + PROBE_DAY_RUN_OVERDUE_HOURS * HOUR_MS) };
+  }
+  const last = run.lastActivityMs ?? run.startedMs;
+  if (nowMs - last > PROBE_DAY_RUN_IDLE_HOURS * HOUR_MS) {
+    return { source: 'mcp-probes', kind: 'PROBE_DAY_RUN_STALLED', detail: `the daily probe run has made no progress for ${((nowMs - last) / HOUR_MS).toFixed(1)}h (limit ${PROBE_DAY_RUN_IDLE_HOURS}h): a continuation was probably lost`, since: isoAt(last + PROBE_DAY_RUN_IDLE_HOURS * HOUR_MS) };
+  }
+  return null;
+}
+
+/** Pure: one failed cache refresh below the escalation threshold is still reported (it no longer waits for 3). */
+export function judgeLatestCacheRefresh(component: string, streak: number, threshold: number, latestStartedIso: string | null): Breach | null {
+  if (streak === 0 || streak >= threshold) return null;
+  return { source: 'mcp-cache', kind: 'LATEST_CACHE_REFRESH_FAILED', detail: `the newest ${component} cache refresh failed (${streak} in a row; escalates at ${threshold}): the figures it should have refreshed are older than the ingest`, since: latestStartedIso };
+}
+
+/** Rows counted by check 9: legacy 'running' rows AND open daily-run batch rows. */
+export function isOpenScanRunStatus(status: string | null): boolean {
+  return status === 'running' || (status ?? '').startsWith('batch running ');
 }
 
 async function main(): Promise<void> {
@@ -346,6 +463,8 @@ async function main(): Promise<void> {
     for (const component of ['dash', 'reach'] as const) {
       const failedAt = cacheFailureStreak(cacheRows.map((row) => row[component]));
       const cacheStreak = failedAt.length;
+      const single = judgeLatestCacheRefresh(component === 'dash' ? 'dashboard' : 'reachability', cacheStreak, CONSECUTIVE, cacheRows[0]?.started_at ?? null);
+      if (single) breaches.push({ ...single, source });
       if (cacheStreak >= CONSECUTIVE) {
         breaches.push({
           source, kind: 'CACHE_REFRESH_FAILURES',
@@ -408,20 +527,31 @@ async function main(): Promise<void> {
      run is red once, on the day; nothing here looked at it, so the next green
      day erased it. The newest run's own recorded state is the evidence. */
   try {
-    const runs = await q<{
-      state: string; started_at: string; started_ms: string; age_hours: string;
-      expected: number | null; persisted: number | null; failed_internal: number | null; failure_code: string | null;
-    }>(
-      `SELECT state, started_at::text,
+    const runs = await q<CollectionRunRow & { id: string; daily: boolean; scheduled_for: string | null }>(
+      `SELECT id, state, started_at::text,
               (extract(epoch FROM started_at) * 1000)::bigint::text AS started_ms,
               round(extract(epoch FROM (now() - started_at)) / 3600.0, 1)::text AS age_hours,
               expected_endpoint_count AS expected, persisted_endpoint_count AS persisted,
-              failed_internal_count AS failed_internal, failure_code
+              failed_internal_count AS failed_internal, failure_code,
+              (scheduled_for IS NOT NULL AND scheduled_for = date_trunc('day', scheduled_for AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS daily,
+              to_char(scheduled_for AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS scheduled_for
          FROM mcp_probe_runs ORDER BY started_at DESC LIMIT 1`,
     );
     const run = runs[0];
-    const breach = judgeCollectionRun(run, { source: 'mcp-probes', prefix: 'PROBE_RUN', noun: 'endpoint probe sweep' },
-      { runningLimitHours: PROBE_RUNNING_LIMIT_HOURS, staleHours: PROBE_STALE_HOURS });
+    let breach: Breach | null;
+    if (run && run.daily && run.state === 'RUNNING' && run.scheduled_for) {
+      // Resumable daily run: activity = newest stored row or newest batch row for this run.
+      const act = await q<{ last_ms: string | null }>(
+        `SELECT (extract(epoch FROM greatest(
+                   (SELECT max(probed_at) FROM mcp_endpoint_probes WHERE probe_run_id = $1),
+                   (SELECT max(coalesce(finished_at, started_at)) FROM scan_runs WHERE status LIKE $2))) * 1000)::bigint::text AS last_ms`,
+        [run.id, `batch % run=${run.id} %`],
+      );
+      breach = judgeDayRun({ state: run.state, scheduledFor: run.scheduled_for, lastActivityMs: act[0]?.last_ms ? Number(act[0].last_ms) : null, startedMs: Number(run.started_ms) }, Date.now());
+    } else {
+      breach = judgeCollectionRun(run, { source: 'mcp-probes', prefix: 'PROBE_RUN', noun: 'endpoint probe sweep' },
+        { runningLimitHours: PROBE_RUNNING_LIMIT_HOURS, staleHours: PROBE_STALE_HOURS });
+    }
     if (breach) breaches.push(breach);
     else console.log(`[ingest-watchdog] mcp-probes: newest sweep ${run!.state} ${run!.age_hours}h ago — persisted ${run!.persisted ?? '?'} of ${run!.expected ?? '?'}`);
   } catch (e) {
@@ -502,7 +632,7 @@ async function main(): Promise<void> {
     const rows = await q<{ started_at: string; started_ms: string; status: string | null }>(
       `SELECT started_at::text, (extract(epoch FROM started_at) * 1000)::bigint::text AS started_ms, status
          FROM scan_runs
-        WHERE status = 'running' AND started_at > now() - make_interval(days => $1)`,
+        WHERE (status = 'running' OR status LIKE 'batch running %') AND finished_at IS NULL AND started_at > now() - make_interval(days => $1)`,
       [SCAN_RUN_LOOKBACK_DAYS],
     );
     const breach = judgeAbandonedScanRuns(rows, Date.now());
@@ -510,6 +640,74 @@ async function main(): Promise<void> {
     else console.log(`[ingest-watchdog] scan-runs: no run open past ${SCAN_RUN_ABANDONED_HOURS}h in the last ${SCAN_RUN_LOOKBACK_DAYS} days`);
   } catch (e) {
     breaches.push({ source: 'scan-runs', kind: 'SCAN_RUNS_UNREADABLE', detail: `scan_runs read failed: ${e instanceof Error ? e.message : String(e)}`, since: null });
+  }
+
+  // ── 10. Discover coverage ───────────────────────────────────────────────────
+  try {
+    const cov = await q<{ observed: string | null; eligible: string | null }>(
+      `SELECT (SELECT count(DISTINCT endpoint_url) FROM mcp_endpoint_probes
+                 WHERE discover_status IS NOT NULL AND probed_at > now() - make_interval(hours => $1))::text AS observed,
+               (SELECT count(DISTINCT r->>'url') FROM mcp_servers s, jsonb_array_elements(s.remotes) r
+                 WHERE s.status <> 'deleted' AND jsonb_typeof(s.remotes) = 'array' AND coalesce(r->>'url', '') <> '')::text AS eligible`,
+      [COVERAGE_WINDOW_HOURS],
+    );
+    const observed = cov[0]?.observed == null ? null : Number(cov[0].observed);
+    const eligible = cov[0]?.eligible == null ? null : Number(cov[0].eligible);
+    const b = judgeCoverage('discover', observed, eligible, Date.now());
+    if (b) breaches.push(b);
+    else console.log(`[ingest-watchdog] mcp-discover: ${observed} of ${eligible} eligible endpoints observed in ${COVERAGE_WINDOW_HOURS}h`);
+  } catch (e) {
+    breaches.push({ source: 'mcp-discover', kind: 'COVERAGE_UNREADABLE', detail: `discover coverage read failed: ${e instanceof Error ? e.message : String(e)}`, since: null });
+  }
+
+  // ── 11 + 12. tools/list target collapse and reference sweep age ────────────
+  try {
+    const runs = await q<{ eligible: number; started_at: string; started_ms: string }>(
+      `SELECT eligible_endpoint_count AS eligible, started_at::text, (extract(epoch FROM started_at) * 1000)::bigint::text AS started_ms
+         FROM mcp_tool_collection_runs WHERE trigger_kind = 'SCHEDULED' ORDER BY started_at DESC LIMIT $1`,
+      [TARGET_COLLAPSE_HISTORY + 1],
+    );
+    const collapse = judgeTargetCollapse(runs.map((r) => Number(r.eligible)), runs[0]?.started_at ?? null);
+    if (collapse) breaches.push(collapse);
+    if (runs[0]) {
+      const ref = await q<{ finished_ms: string | null }>(
+        `SELECT (extract(epoch FROM max(s.finished_at)) * 1000)::bigint::text AS finished_ms
+           FROM scan_runs s
+          WHERE s.finished_at IS NOT NULL AND s.finished_at <= $1::timestamptz
+            AND s.finished_at > $1::timestamptz - interval '14 days'
+            AND s.status ~ '^(ok|error) attempted=' AND s.status !~ ' SMOKE'
+            AND EXISTS (SELECT 1 FROM mcp_endpoint_probes p WHERE p.discover_status IS NOT NULL AND p.probed_at BETWEEN s.started_at AND s.finished_at)`,
+        [runs[0].started_at],
+      );
+      const b = judgeReferenceSweep(Number(runs[0].started_ms), ref[0]?.finished_ms ? Number(ref[0].finished_ms) : null);
+      if (b) breaches.push(b);
+      else if (!collapse) console.log(`[ingest-watchdog] mcp-tools: newest run targeted ${runs[0].eligible} endpoints from a fresh reference sweep`);
+    }
+  } catch (e) {
+    breaches.push({ source: 'mcp-tools', kind: 'TOOL_TARGETS_UNREADABLE', detail: `tools/list target read failed: ${e instanceof Error ? e.message : String(e)}`, since: null });
+  }
+
+  // ── 13. Observation freshness and missing UTC days, per kind ────────────────
+  {
+    const since = `date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '3 days'`;
+    const kinds: { kind: string; sql: string }[] = [
+      { kind: 'reachability', sql: `SELECT to_char(probed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, (extract(epoch FROM max(probed_at)) * 1000)::bigint::text AS m FROM mcp_endpoint_probes WHERE probed_at >= ${since} AND discover_status IS NULL GROUP BY 1` },
+      { kind: 'discover', sql: `SELECT to_char(probed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, (extract(epoch FROM max(probed_at)) * 1000)::bigint::text AS m FROM mcp_endpoint_probes WHERE probed_at >= ${since} AND discover_status IS NOT NULL GROUP BY 1` },
+      { kind: 'tools', sql: `SELECT to_char(captured_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, (extract(epoch FROM max(captured_at)) * 1000)::bigint::text AS m FROM mcp_tool_captures WHERE captured_at >= ${since} GROUP BY 1` },
+      { kind: 'resources', sql: `SELECT to_char(captured_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, (extract(epoch FROM max(captured_at)) * 1000)::bigint::text AS m FROM mcp_resource_captures WHERE captured_at >= ${since} GROUP BY 1` },
+      { kind: 'prompts', sql: `SELECT to_char(captured_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS d, (extract(epoch FROM max(captured_at)) * 1000)::bigint::text AS m FROM mcp_prompt_captures WHERE captured_at >= ${since} GROUP BY 1` },
+    ];
+    for (const k of kinds) {
+      try {
+        const rows = await q<{ d: string; m: string }>(k.sql);
+        const newest = rows.length ? Math.max(...rows.map((r) => Number(r.m))) : null;
+        const found = judgeObservationKind(k.kind, newest, new Set(rows.map((r) => r.d)), Date.now());
+        breaches.push(...found);
+        if (found.length === 0) console.log(`[ingest-watchdog] mcp-${k.kind}: newest observation ${((Date.now() - (newest ?? 0)) / HOUR_MS).toFixed(1)}h old; no missing UTC day in the last two`);
+      } catch (e) {
+        breaches.push({ source: `mcp-${k.kind}`, kind: 'OBSERVATION_UNREADABLE', detail: `${k.kind} observation read failed: ${e instanceof Error ? e.message : String(e)}`, since: null });
+      }
+    }
   }
 
   if (breaches.length === 0) {
@@ -537,7 +735,7 @@ async function main(): Promise<void> {
 }
 
 if (require.main === module) {
-  main().catch(async (e) => {
+  runWorkerMain('ingest-watchdog', () => main()).catch(async (e) => {
     console.error('[ingest-watchdog] watchdog itself failed:', e instanceof Error ? e.message : e);
     await endIngestPool();
     process.exit(1);

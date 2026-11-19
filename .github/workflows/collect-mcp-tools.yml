@@ -279,6 +279,7 @@ jobs:
           AIVE_TOOL_WORKFLOW_RUN_ID: ${{ github.run_id }}
           AIVE_TOOL_WORKFLOW_RUN_ATTEMPT: ${{ github.run_attempt }}
           AIVE_TOOL_COLLECTOR_VERSION: ${{ github.sha }}
+          RUN_RECORD_PATH: ${{ runner.temp }}/tools-run-record.json
         run: npm run collect:mcp-tools
 
       # WATCH MONITOR TICK. Wakes the app's fenced monitor tick right after the
@@ -323,6 +324,17 @@ jobs:
           PROMPTS_LIMIT: ${{ inputs.prompts_limit }}
         run: npm run collect:mcp-prompts
 
+      # Re-reads the tool collection run the worker recorded; counted by the gate step like a collector. Placed after
+      # the three collectors so the watch tick stays directly after tools/list (verify:watch-evaluation-trigger).
+      - name: Verify tools run record
+        id: tools_record
+        if: always() && steps.tools.outcome == 'success'
+        continue-on-error: true
+        env:
+          AIVE_INGEST_DATABASE_URL: ${{ secrets.AIVE_INGEST_DATABASE_URL }}
+          RUN_RECORD_PATH: ${{ runner.temp }}/tools-run-record.json
+        run: npx tsx scripts/assert-run-record.ts
+
       # Re-imposes failure AFTER all three have run. Each outcome is printed so
       # the log says which method failed without opening three step panes.
       - name: Fail if any collector failed
@@ -332,7 +344,9 @@ jobs:
           echo "resources/list : ${{ steps.resources.outcome }}"
           echo "prompts/list   : ${{ steps.prompts.outcome }}"
           echo "watch tick     : ${{ steps.watch.outcome }}"
+          echo "tools record   : ${{ steps.tools_record.outcome }}"
           failed=0
+          [ "${{ steps.tools_record.outcome }}" = "failure" ] && failed=1
           [ "${{ steps.tools.outcome }}" = "failure" ] && failed=1
           [ "${{ steps.resources.outcome }}" = "failure" ] && failed=1
           [ "${{ steps.prompts.outcome }}" = "failure" ] && failed=1

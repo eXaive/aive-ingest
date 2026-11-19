@@ -120,3 +120,13 @@ jobs:
         run: npm run verify:rejection-parsing
       - name: verify:host-backoff
         run: npm run verify:host-backoff
+      # 2026-11-19 (MCP Phase 1). The two database-backed verifiers run their pure part here; their disposable-Postgres
+      # scenarios run only where MCP_PHASE1_DISPOSABLE_PG_URL points at a loopback database (never a hosted one).
+      - name: verify:probe-day-run
+        run: npm run verify:probe-day-run
+      - name: verify:watchdog-phase1b
+        run: npm run verify:watchdog-phase1b
+      - name: verify:hollow-guard
+        run: npm run verify:hollow-guard
+      - name: verify:caller-timeout
+        run: npm run verify:caller-timeout

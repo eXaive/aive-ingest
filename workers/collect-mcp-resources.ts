@@ -28,6 +28,7 @@
 
 import { endIngestPool } from '../lib/ingest/db';
 import { runListCollector, type ListSpec } from '../lib/mcp/listCollector';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
 
 /**
  * BYTE-IDENTICAL to RESOURCES_USER_AGENT in eXaive/aive-platform
@@ -86,7 +87,7 @@ export async function collectMcpResources() {
 }
 
 if (require.main === module) {
-  collectMcpResources()
+  runWorkerMain('collect-mcp-resources', () => collectMcpResources())
     .then(async (r) => {
       await endIngestPool();
       // NO HOLLOW SUCCESS. Every outcome is a capture row, so zero captures

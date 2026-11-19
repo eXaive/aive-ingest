@@ -83,7 +83,7 @@ import { createHash }   from 'crypto';
 // service key. logIngestionPg is the ingest-local ingestion_log writer; the
 // shared workers/logIngestion.ts (service-key client) is untouched for its
 // private-repo callers. See lib/ingest/db.ts.
-import { q, upsertRows, insertRows, endIngestPool, logIngestionPg, type IngestionResult } from '../lib/ingest/db';
+import { q, upsertRows, insertRows, endIngestPool, logIngestionPg, type IngestionResult, connectWithRetry } from '../lib/ingest/db';
 import { hashCanonical } from '../lib/mcp/canonicalize';
 import { parseLimit } from "../lib/ingest/parseLimit";
 import {
@@ -94,6 +94,7 @@ import {
   type CacheRefreshStatus,
   type RegistryOutcome,
 } from '../lib/ingest/mcpRegistryOutcome';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
 
 const REGISTRY_BASE = 'https://registry.modelcontextprotocol.io/v0.1';
 const PAGE_LIMIT    = 100;
@@ -918,6 +919,44 @@ const skippedAttempt = (): CacheAttempt => ({
   durationMs: 0, startedAt: null, finishedAt: null,
 });
 
+/* CALLER-LEVEL TIMEOUT FOR THE DASHBOARD REFRESH (2026-11-19). aive_ingest's role statement_timeout is 120 s
+   and a function-level SET statement_timeout cannot extend the caller's timer (verified 2026-10-02). The refresh
+   took 121.8 s on 2026-11-19 (fallback cron job 22, which already sets 300 s in its own command) and failed with
+   STATEMENT_TIMEOUT on this path on 2026-11-13. SET LOCAL inside ONE pinned transaction raises the limit for
+   this single statement only: every other query of this job and of every other worker keeps 120 s, and it is
+   valid under both Supavisor session and transaction pooling.
+   Why 270 s and not job 22's 300 s: the refresh runs after a walk budgeted at 20 min inside a 30-min job
+   (timeout-minutes: 30), followed by the reachability refresh (~36 s) and the freshness tripwire. 20 + 4.5 + ~2
+   leaves ~3.5 min of margin; 300 s would leave ~3. This is a TEMPORARY safeguard; the fix is incremental
+   aggregation (aive-platform docs/mcp/mcp-dashboard-incremental-aggregation-proposal-20261119.md). */
+export const DASHBOARD_REFRESH_TIMEOUT_SECONDS = 270;
+
+/** SQL statements for one statement under a transaction-scoped timeout. Pure; exported for the verifier. */
+export function callerTimeoutStatements(sql: string, seconds: number): string[] {
+  if (!Number.isInteger(seconds) || seconds < 1 || seconds > 600) throw new Error('caller timeout must be 1-600 s');
+  return ['BEGIN', `SET LOCAL statement_timeout = '${seconds}s'`, sql, 'COMMIT'];
+}
+
+/** Run one statement on ONE pinned connection with a transaction-scoped statement_timeout. ROLLBACK on error. */
+export async function queryWithCallerTimeout<T>(sql: string, seconds: number, connect = connectWithRetry): Promise<T[]> {
+  const [begin, setLocal, stmt, commit] = callerTimeoutStatements(sql, seconds);
+  const client = await connect('dashboard-refresh');
+  try {
+    await client.query(begin);
+    try {
+      await client.query(setLocal);
+      const res = await client.query(stmt);
+      await client.query(commit);
+      return res.rows as T[];
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+  } finally {
+    client.release();
+  }
+}
+
 export async function refreshMcpCaches(): Promise<CacheRefreshBundle> {
   async function readCacheHealth(): Promise<CacheRefreshHealth | null> {
     try {
@@ -934,12 +973,15 @@ export async function refreshMcpCaches(): Promise<CacheRefreshBundle> {
   async function runCacheRefresh(
     component: 'dashboard' | 'reachability',
     sql: string,
+    callerTimeoutSeconds: number | null = null,
   ): Promise<CacheAttempt> {
     const attempt = skippedAttempt();
     const startedMs = Date.now();
     attempt.startedAt = new Date(startedMs).toISOString();
     try {
-      const refreshed = await q<{ computed_at: string | null }>(sql);
+      const refreshed = callerTimeoutSeconds === null
+        ? await q<{ computed_at: string | null }>(sql)
+        : await queryWithCallerTimeout<{ computed_at: string | null }>(sql, callerTimeoutSeconds);
       attempt.status = 'SUCCEEDED';
       console.log(`[ingest-mcp-registry] ${component} cache refreshed at ${refreshed[0]?.computed_at ?? 'unknown'}`);
     } catch (error) {
@@ -950,6 +992,10 @@ export async function refreshMcpCaches(): Promise<CacheRefreshBundle> {
         `[ingest-mcp-registry] ${component} cache refresh FAILED class=${attempt.errorClass}: ${attempt.error} — ` +
         'registry ingestion remains committed; the other cache is evaluated independently',
       );
+      /* Not silent (2026-11-19): the ingest exit code still does not turn red for a cache failure (2026-09-02
+         decision), but the job carries an annotation and the watchdog's LATEST_CACHE_REFRESH_FAILED reports a
+         single failure on its next run instead of waiting for three in a row. */
+      console.log(`::warning title=${component} cache refresh failed (${attempt.errorClass})::the registry ingest is committed; the ${component} figures were not refreshed by this run`);
     } finally {
       attempt.durationMs = Date.now() - startedMs;
       attempt.finishedAt = new Date().toISOString();
@@ -973,7 +1019,7 @@ export async function refreshMcpCaches(): Promise<CacheRefreshBundle> {
   }
 
   const dashboard = await runCacheRefresh(
-    'dashboard', 'SELECT public.trigger_mcp_dashboard_refresh() AS computed_at',
+    'dashboard', 'SELECT public.trigger_mcp_dashboard_refresh() AS computed_at', DASHBOARD_REFRESH_TIMEOUT_SECONDS,
   );
   const reachability = await runCacheRefresh(
     'reachability', 'SELECT public.trigger_mcp_reachability_refresh() AS computed_at',
@@ -1460,7 +1506,7 @@ function annotate(r: RunResult): void {
 }
 
 if (require.main === module) {
-  ingestMCPRegistry()
+  runWorkerMain('ingest-mcp-registry', () => ingestMCPRegistry())
     .then(async r => {
       console.log('[ingest-mcp-registry] Result:', r);
       annotate(r);

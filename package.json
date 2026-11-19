@@ -53,6 +53,10 @@
     "verify:watch-evaluation-trigger": "tsx scripts/verify-watch-evaluation-trigger.ts",
     "verify:protocol-watch": "tsx scripts/verify-protocol-watch.ts",
     "verify:protocol-watch-trial-guard": "tsx scripts/verify-protocol-watch-trial-guard.ts",
+    "verify:probe-day-run": "tsx scripts/verify-probe-day-run.ts",
+    "verify:watchdog-phase1b": "tsx scripts/verify-watchdog-phase1b.ts",
+    "verify:hollow-guard": "tsx scripts/verify-hollow-guard.ts",
+    "verify:caller-timeout": "tsx scripts/verify-caller-timeout.ts",
     "watch:protocols": "tsx workers/protocol-watch.ts"
   },
   "dependencies": {

@@ -55,6 +55,7 @@
  */
 
 import { q, upsertRows, insertRows, withRollback, endIngestPool, logIngestionPg } from '../lib/ingest/db';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
 
 const REPOS = ['modelcontextprotocol/registry', 'modelcontextprotocol/modelcontextprotocol'] as const;
 const SOURCE_SLUG = 'mcp-governance';
@@ -433,7 +434,7 @@ export async function ingestMcpGovernance(): Promise<{ fetched: number; upserted
 
 // CLI entry / GHA workflow entrypoint
 if (require.main === module) {
-  ingestMcpGovernance()
+  runWorkerMain('ingest-mcp-governance', () => ingestMcpGovernance())
     .then(async (r) => {
       await endIngestPool();
       // NO HOLLOW SUCCESS — see the header. Zero rows mirrored from two active

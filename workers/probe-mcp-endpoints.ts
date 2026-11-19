@@ -37,9 +37,17 @@
  * (cap endpoint count for smoke tests; unset = full corpus).
  */
 
-import { q, insertRows, endIngestPool } from '../lib/ingest/db';
+import { writeFileSync, appendFileSync } from 'node:fs';
+import { q, insertRows, endIngestPool, connectWithRetry } from '../lib/ingest/db';
 import { parseLimit } from '../lib/ingest/parseLimit';
 import { assertOutboundAllowed, SsrfBlockedError } from '../lib/net/ssrfGuard';
+import { runWorkerMain } from '../lib/ingest/hollowGuard';
+import {
+  DAILY_DEADLINE_MINUTES_DEFAULT, LEGACY_DEADLINE_MINUTES_DEFAULT, HEARTBEAT_MS, SELF_FENCE_MS,
+  DAILY_INSERT_CHUNK, DAILY_MAX_PENDING_MS,
+  batchStatus, parseBatchStatus, isLiveOwner, utcDayStart, decideClaim, endpointKey, planRemaining,
+  dayRunCounts, finishState, exitCodeFor, invocationsNeeded, maxInvocationsFrom, type InvocationOutcome,
+} from '../lib/mcp/probeDayRun';
 
 const USER_AGENT =
   'AIVE-MCP-EndpointProbe/1.0 (+https://github.com/eXaive/aive-ingest; reachability check only, no auth attempted)';
@@ -439,39 +447,28 @@ export async function assertProbeFreshness(): Promise<void> {
   console.log(`[probe-mcp-endpoints] freshness ok — newest probe ${ageHours.toFixed(1)}h old`);
 }
 
-// ── main ─────────────────────────────────────────────────────────────────────
-export async function probeMcpEndpoints(
-  dependencies: ProbeExecutionDependencies = defaultDependencies,
-  provenance: ProbeRunProvenance = provenanceFromEnvironment(),
-): Promise<{
-  probed: number; written: number; skippedDeletedServers: number; errors: number;
-  byClass: Record<string, number>; probeRunId: string;
-}> {
-  const startedAt = dependencies.now();
-  // Mandatory and fail-closed: no endpoint selection or network activity may
-  // begin until the authoritative run identity is durable.
-  const probeRunId = await openProbeRun(startedAt, provenance, dependencies.query);
-  const scanId = await openScanRun(startedAt, dependencies.query);
-  let errors = 0;
-  const counts: ProbeRunCounts = {
-    expected: 0, eligible: 0, attempted: 0, completed: 0,
-    persisted: 0, notAttempted: 0, failedInternal: 0, excluded: 0,
-  };
+// ── shared: eligible endpoints ───────────────────────────────────────────────
+export interface EligibleSelection {
+  items: { serverId: string; url: string }[];
+  servers: number;
+  skippedDeletedServers: number;
+  duplicateEndpoints: number;
+}
 
-  try {
-
+/** Every (server_id, url) pair to probe today, in the long-standing ORDER BY name order. Shared by both modes. */
+export async function loadEligibleEndpoints(query: typeof q): Promise<EligibleSelection> {
   // Deleted servers are skipped entirely (their endpoints are expected dead;
   // probing them would pollute the reachability signal). Count reported.
-  const skippedRows = await dependencies.query<{ n: string }>(
+  const skippedRows = await query<{ n: string }>(
     "SELECT count(*) AS n FROM mcp_servers WHERE status = 'deleted' AND remotes IS NOT NULL AND jsonb_array_length(remotes) > 0",
   );
   const skippedDeletedServers = Number(skippedRows[0]?.n ?? 0);
 
-  const servers = await dependencies.query<{ id: string; remotes: { url?: string }[] }>(
+  const servers = await query<{ id: string; remotes: { url?: string }[] }>(
     "SELECT id, remotes FROM mcp_servers WHERE status != 'deleted' AND remotes IS NOT NULL AND jsonb_array_length(remotes) > 0 ORDER BY name",
   );
 
-  let items: { serverId: string; url: string }[] = [];
+  const items: { serverId: string; url: string }[] = [];
   /* DE-DUP ON (server_id, url) -- the effective unique key within a run, since
      probe_run_id and observation_kind are constant across it.
 
@@ -497,47 +494,78 @@ export async function probeMcpEndpoints(
   if (duplicateEndpoints > 0) {
     console.log(`[probe-mcp-endpoints] ${duplicateEndpoints} duplicate (server,url) endpoint(s) collapsed — same address declared under multiple transports`);
   }
+  return { items, servers: servers.length, skippedDeletedServers, duplicateEndpoints };
+}
 
-  counts.expected = items.length;
-  const limitParsed = parseLimit(process.env.PROBE_LIMIT, Number.MAX_SAFE_INTEGER);
-  if (!limitParsed.ok || limitParsed.value === null) {
-    throw new Error(`PROBE_LIMIT unreadable: ${limitParsed.problem}`);
-  }
-  if (items.length > limitParsed.value) {
-    console.log(`[probe-mcp-endpoints] PROBE_LIMIT=${limitParsed.value} — probing first ${limitParsed.value} of ${items.length} endpoints (smoke run, NOT a full scan)`);
-    items = items.slice(0, limitParsed.value);
-  }
-  counts.eligible = items.length;
-  counts.excluded = counts.expected - counts.eligible;
-  await updateProbeRun(probeRunId, 'RUNNING', counts, null, dependencies.query);
+// ── shared: bounded dispatch + progressive persistence ──────────────────────
+const COLS = ['server_id', 'endpoint_url', 'probed_at', 'http_status', 'response_time_ms', 'error_class', 'tls_valid', 'redirect_target', 'note', 'probe_method', 'content_type', 'response_headers', 'probe_run_id', 'observation_kind'];
 
-  console.log(`[probe-mcp-endpoints] ${servers.length} servers → ${items.length} endpoints; ${skippedDeletedServers} deleted servers skipped`);
+export interface DispatchResult {
+  completed: number; attempted: number; notAttempted: number;
+  persisted: number; persistedAttempted: number;
+  /** Probed but not stored (failed chunk, or skipped by the run-unique index). */
+  lost: number; lostAttempted: number;
+  /** Rows a resumed invocation found already stored (ON CONFLICT skip on a key another invocation wrote). */
+  alreadyStored: number;
+  errors: number; byClass: Record<string, number>;
+  deadlineHit: boolean; stopped: boolean; notDispatched: number;
+}
+
+/**
+ * Probe `items` with CONCURRENCY workers, flushing every INSERT_CHUNK rows. No new item is dispatched once
+ * `deadlineAtMs` has passed or `shouldStop()` is true; requests already in flight finish and are flushed
+ * (graceful drain). `onFlushed` runs after every flush (the daily mode's heartbeat). Never throws for a failed
+ * chunk: it is counted and the run cannot be COMPLETE.
+ */
+export function newDispatchResult(): DispatchResult {
+  return {
+    completed: 0, attempted: 0, notAttempted: 0, persisted: 0, persistedAttempted: 0,
+    lost: 0, lostAttempted: 0, alreadyStored: 0, errors: 0, byClass: {},
+    deadlineHit: false, stopped: false, notDispatched: 0,
+  };
+}
+
+/** `r` is owned by the caller and updated in place, so a caller that catches an exception mid-sweep still
+ *  sees exactly what was completed and persisted up to that point (the pre-refactor accounting). */
+async function dispatchProbes(
+  items: readonly { serverId: string; url: string }[],
+  probeRunId: string,
+  dependencies: ProbeExecutionDependencies,
+  opts: {
+    deadlineAtMs: number; shouldStop?: () => Promise<boolean>; onFlushed?: () => Promise<void>; resumed: boolean;
+    /** Rows per flush (default INSERT_CHUNK, the long-standing single-mode value). */
+    chunkSize?: number;
+    /** Flush when the oldest unflushed row is this old (default: no time limit, single mode). */
+    maxPendingMs?: number;
+  },
+  r: DispatchResult = newDispatchResult(),
+): Promise<DispatchResult> {
+  let pending: ProbeRow[] = [];
+  let oldestPendingMs: number | null = null;
+  const chunkSize = opts.chunkSize ?? INSERT_CHUNK;
+  const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
 
   // Results flush to the DB progressively (every INSERT_CHUNK completed
   // probes), same posture as the ingest workers' during-run chunk writes: a
   // process death mid-sweep keeps everything probed so far instead of losing
   // the hour. Insert failures are run errors (red run), never dropped silently.
-  const COLS = ['server_id', 'endpoint_url', 'probed_at', 'http_status', 'response_time_ms', 'error_class', 'tls_valid', 'redirect_target', 'note', 'probe_method', 'content_type', 'response_headers', 'probe_run_id', 'observation_kind'];
-  const byClass: Record<string, number> = {};
-  let written = 0;
-  let pending: ProbeRow[] = [];
-
   const flush = async () => {
     if (pending.length === 0) return;
     const chunk = pending;
     pending = [];
-    const sleep = dependencies.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    oldestPendingMs = null;
+    const chunkAttempted = chunk.filter((row) => row.probe_method !== null).length;
     const insertChunk = async (): Promise<number> => {
       for (let attempt = 0; ; attempt++) {
         try {
-          return await dependencies.insert('mcp_endpoint_probes', COLS, chunk.map((r) => [
-        r.server_id, r.endpoint_url, r.probed_at, r.http_status, r.response_time_ms,
-        r.error_class, r.tls_valid, r.redirect_target, r.note,
-        // jsonb pre-serialized per lib/ingest/db contract (node-pg would
-        // otherwise mangle objects into Postgres array/record literals).
-        r.probe_method, r.content_type,
-        r.response_headers ? JSON.stringify(r.response_headers) : null,
-        probeRunId, 'REACHABILITY',
+          return await dependencies.insert('mcp_endpoint_probes', COLS, chunk.map((row) => [
+            row.server_id, row.endpoint_url, row.probed_at, row.http_status, row.response_time_ms,
+            row.error_class, row.tls_valid, row.redirect_target, row.note,
+            // jsonb pre-serialized per lib/ingest/db contract (node-pg would
+            // otherwise mangle objects into Postgres array/record literals).
+            row.probe_method, row.content_type,
+            row.response_headers ? JSON.stringify(row.response_headers) : null,
+            probeRunId, 'REACHABILITY',
           ]), 'probe_run_id, server_id, endpoint_url, observation_kind', 'probe_run_id IS NOT NULL');
         } catch (err) {
           if (!isConnectionLimit(err) || attempt >= CONNECTION_LIMIT_RETRY_MS.length) throw err;
@@ -556,57 +584,171 @@ export async function probeMcpEndpoints(
          On run #36 (2026-09-05) 88 duplicate rows aborted 17 whole 500-row
          chunks, discarding 8,300 good rows for 88 bad ones. DO NOTHING caps
          that blast radius at the offending row. */
-      written += inserted;
-      counts.persisted += inserted;
+      r.persisted += inserted;
+      if (inserted === chunk.length) r.persistedAttempted += chunkAttempted;
       if (inserted < chunk.length) {
-        /* Deliberate: a collision surviving the dedup above is genuinely
-           unexpected, so it counts as failedInternal and the run reports
-           PARTIAL rather than COMPLETE. A false COMPLETE on a lossy run is
-           exactly what the run-state machinery exists to catch. */
-        counts.failedInternal += chunk.length - inserted;
-        console.error(`[probe-mcp-endpoints] ${chunk.length - inserted} row(s) in a ${chunk.length}-row chunk hit the run-unique index and were skipped`);
+        const skipped = chunk.length - inserted;
+        if (opts.resumed) {
+          /* A resumed daily invocation can meet a key written by an earlier (presumed-dead) invocation that was
+             still in flight when the lease was taken over. The row IS stored, so it is neither lost nor
+             re-counted here; the run's counts are rebuilt from stored rows at the end. Logged, never silent. */
+          r.alreadyStored += skipped;
+          console.warn(`[probe-mcp-endpoints] ${skipped} row(s) were already stored for this run by another invocation (lease overlap); not counted twice`);
+        } else {
+          /* Deliberate: a collision surviving the dedup above is genuinely
+             unexpected, so it counts as failedInternal and the run reports
+             PARTIAL rather than COMPLETE. A false COMPLETE on a lossy run is
+             exactly what the run-state machinery exists to catch. */
+          r.lost += skipped;
+          console.error(`[probe-mcp-endpoints] ${skipped} row(s) in a ${chunk.length}-row chunk hit the run-unique index and were skipped`);
+        }
+        // Which rows landed is unknown from a row count, so attempted-ness of the stored subset is approximated
+        // as all-attempted minus the skipped share; the daily mode recomputes from stored rows anyway.
+        r.persistedAttempted += Math.max(0, chunkAttempted - skipped);
+        if (!opts.resumed) r.lostAttempted += Math.min(skipped, chunkAttempted);
       }
     } catch (err) {
-      errors++;
-      counts.failedInternal += chunk.length;
+      r.errors++;
+      r.lost += chunk.length;
+      r.lostAttempted += chunkAttempted;
       console.error(`[probe-mcp-endpoints] insert chunk (${chunk.length} rows) failed:`, err instanceof Error ? err.message : err);
     }
+    if (opts.onFlushed) await opts.onFlushed();
   };
 
   let cursor = 0;
-  let done = 0;
+  /* First worker error wins and stops the others COOPERATIVELY: each finishes the await it is in (including an
+     in-flight chunk insert) and then exits, so no orphaned worker keeps probing or writing after the caller has
+     recorded the run's state. Rows still pending in memory are not flushed on error: they count as losses. */
+  let abortError: unknown = null;
   const workerLoop = async () => {
+    try {
+      await workerBody();
+    } catch (err) {
+      if (abortError === null) abortError = err;
+    }
+  };
+  const workerBody = async () => {
     while (true) {
+      if (abortError !== null) return;
+      if (dependencies.now().getTime() >= opts.deadlineAtMs) {
+        if (!r.deadlineHit) console.log(`[probe-mcp-endpoints] deadline reached — no new endpoints dispatched; draining in-flight requests`);
+        r.deadlineHit = true;
+        return;
+      }
+      if (opts.shouldStop && await opts.shouldStop()) { r.stopped = true; return; }
       const i = cursor++;
       if (i >= items.length) return;
       const row = await dependencies.probe(items[i].serverId, items[i].url);
-      byClass[row.error_class] = (byClass[row.error_class] ?? 0) + 1;
-      if (row.probe_method === null) counts.notAttempted++;
-      else counts.attempted++;
+      r.byClass[row.error_class] = (r.byClass[row.error_class] ?? 0) + 1;
+      if (row.probe_method === null) r.notAttempted++;
+      else r.attempted++;
+      if (pending.length === 0) oldestPendingMs = dependencies.now().getTime();
       pending.push(row);
-      done++;
-      counts.completed++;
-      if (pending.length >= INSERT_CHUNK) await flush();
-      if (done % 500 === 0) console.log(`[probe-mcp-endpoints] ${done}/${items.length} probed`);
+      r.completed++;
+      const tooOld = opts.maxPendingMs !== undefined && oldestPendingMs !== null && dependencies.now().getTime() - oldestPendingMs >= opts.maxPendingMs;
+      if (pending.length >= chunkSize || tooOld) await flush();
+      if (r.completed % 500 === 0) console.log(`[probe-mcp-endpoints] ${r.completed}/${items.length} probed`);
     }
   };
   await Promise.all(Array.from({ length: CONCURRENCY }, workerLoop));
+  if (abortError !== null) throw abortError;
   await flush();
+  r.notDispatched = Math.max(0, items.length - Math.min(cursor, items.length));
+  return r;
+}
+
+function deadlineMinutesFrom(raw: string | undefined, fallback: number): number {
+  const parsed = parseLimit(raw, fallback);
+  if (!parsed.ok || parsed.value === null || parsed.value < 1) {
+    throw new Error(`PROBE_DEADLINE_MINUTES unreadable: ${parsed.ok ? 'must be >= 1' : parsed.problem}`);
+  }
+  return parsed.value;
+}
+
+// ── main: single-invocation (legacy) mode ────────────────────────────────────
+export async function probeMcpEndpoints(
+  dependencies: ProbeExecutionDependencies = defaultDependencies,
+  provenance: ProbeRunProvenance = provenanceFromEnvironment(),
+): Promise<{
+  probed: number; written: number; skippedDeletedServers: number; errors: number;
+  byClass: Record<string, number>; probeRunId: string; deadlineHit: boolean;
+}> {
+  const startedAt = dependencies.now();
+  // Mandatory and fail-closed: no endpoint selection or network activity may
+  // begin until the authoritative run identity is durable.
+  const probeRunId = await openProbeRun(startedAt, provenance, dependencies.query);
+  const scanId = await openScanRun(startedAt, dependencies.query);
+  const counts: ProbeRunCounts = {
+    expected: 0, eligible: 0, attempted: 0, completed: 0,
+    persisted: 0, notAttempted: 0, failedInternal: 0, excluded: 0,
+  };
+  const progress = newDispatchResult();
+
+  try {
+  // Deadline (2026-11-19): stop dispatching before the job's 120-min timeout kills the process and loses the
+  // run's closing record. A sweep cut by the deadline is PARTIAL, never COMPLETE.
+  const deadlineMinutes = deadlineMinutesFrom(process.env.PROBE_DEADLINE_MINUTES, LEGACY_DEADLINE_MINUTES_DEFAULT);
+  const deadlineAtMs = startedAt.getTime() + deadlineMinutes * 60_000;
+
+  const selection = await loadEligibleEndpoints(dependencies.query);
+  let items = selection.items;
+  const skippedDeletedServers = selection.skippedDeletedServers;
+
+  counts.expected = items.length;
+  const limitParsed = parseLimit(process.env.PROBE_LIMIT, Number.MAX_SAFE_INTEGER);
+  if (!limitParsed.ok || limitParsed.value === null) {
+    throw new Error(`PROBE_LIMIT unreadable: ${limitParsed.problem}`);
+  }
+  if (items.length > limitParsed.value) {
+    console.log(`[probe-mcp-endpoints] PROBE_LIMIT=${limitParsed.value} — probing first ${limitParsed.value} of ${items.length} endpoints (smoke run, NOT a full scan)`);
+    items = items.slice(0, limitParsed.value);
+  }
+  counts.eligible = items.length;
+  counts.excluded = counts.expected - counts.eligible;
+  await updateProbeRun(probeRunId, 'RUNNING', counts, null, dependencies.query);
+
+  console.log(`[probe-mcp-endpoints] ${selection.servers} servers → ${items.length} endpoints; ${skippedDeletedServers} deleted servers skipped; deadline ${deadlineMinutes} min`);
+
+  const dispatched = await dispatchProbes(items, probeRunId, dependencies, { deadlineAtMs, resumed: false }, progress);
+  counts.completed = dispatched.completed;
+  counts.attempted = dispatched.attempted;
+  counts.notAttempted = dispatched.notAttempted;
+  counts.persisted = dispatched.persisted;
+  counts.failedInternal = dispatched.lost;
+  const errors = dispatched.errors;
+  const byClass = dispatched.byClass;
+  const written = dispatched.persisted;
+
   const classStr = Object.entries(byClass).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(' ');
-  const status = `${errors > 0 ? 'error' : 'ok'} probed=${items.length} ${classStr} skipped_deleted_servers=${skippedDeletedServers}`;
-  const runState: ProbeRunState = counts.persisted === counts.completed
-    ? 'COMPLETE'
-    : counts.persisted > 0 ? 'PARTIAL' : 'FAILED';
-  await updateProbeRun(probeRunId, runState, counts, errors > 0 ? 'PROBE_ROW_PERSISTENCE_FAILED' : null, dependencies.query);
+  /* "ok probed=" is how mcp_reachability_panel() (pre-2026-11-19 definition) recognises a COMPLETE sweep. A
+     deadline-cut sweep says "partial probed=" so the panel keeps showing the last complete sweep instead of a
+     partial one. */
+  const prefix = dispatched.deadlineHit ? 'partial' : errors > 0 ? 'error' : 'ok';
+  const status = `${prefix} probed=${dispatched.deadlineHit ? counts.completed : items.length} ${classStr} skipped_deleted_servers=${skippedDeletedServers}${dispatched.deadlineHit ? ` not_dispatched=${dispatched.notDispatched} deadline_minutes=${deadlineMinutes}` : ''}`;
+  const runState: ProbeRunState = dispatched.deadlineHit
+    ? (counts.persisted > 0 ? 'PARTIAL' : 'FAILED')
+    : counts.persisted === counts.completed
+      ? 'COMPLETE'
+      : counts.persisted > 0 ? 'PARTIAL' : 'FAILED';
+  const failureCode = dispatched.deadlineHit ? 'DEADLINE_REACHED' : errors > 0 ? 'PROBE_ROW_PERSISTENCE_FAILED' : null;
+  await updateProbeRun(probeRunId, runState, counts, failureCode, dependencies.query);
   await closeScanRun(scanId, { pages_fetched: null, servers_returned: written, status }, dependencies.query);
 
-  console.log(`[probe-mcp-endpoints] done — probed=${items.length} written=${written} errors=${errors}`);
+  if (dispatched.deadlineHit) {
+    console.log(`::error title=Probe sweep cut at its deadline::${dispatched.notDispatched} of ${items.length} endpoints were not probed within ${deadlineMinutes} min; the run is ${runState}`);
+  }
+  console.log(`[probe-mcp-endpoints] done — probed=${counts.completed} of ${items.length} written=${written} errors=${errors}`);
   console.log(`[probe-mcp-endpoints] breakdown: ${classStr}`);
-  return { probed: items.length, written, skippedDeletedServers, errors, byClass, probeRunId };
+  return { probed: counts.completed, written, skippedDeletedServers, errors, byClass, probeRunId, deadlineHit: dispatched.deadlineHit };
   } catch (err) {
     // Any completed rows not already persisted or attributed to a failed
     // insert are censored collector losses (for example an unexpected worker
     // exception with rows still pending in memory).
+    counts.completed = progress.completed;
+    counts.attempted = progress.attempted;
+    counts.notAttempted = progress.notAttempted;
+    counts.persisted = progress.persisted;
     counts.failedInternal = counts.completed - counts.persisted;
     const terminalState: ProbeRunState = counts.persisted > 0 ? 'PARTIAL' : 'FAILED';
     try {
@@ -623,13 +765,329 @@ export async function probeMcpEndpoints(
   }
 }
 
+// ── main: resumable daily mode (PROBE_RUN_MODE=daily) ────────────────────────
+/** A transaction on ONE pinned connection (BEGIN ... COMMIT, ROLLBACK on throw). */
+export type TransactionRunner = <T>(fn: (tx: typeof q) => Promise<T>) => Promise<T>;
+
+export const defaultTransaction: TransactionRunner = async (fn) => {
+  const client = await connectWithRetry('probe-day-claim');
+  try {
+    await client.query('BEGIN');
+    try {
+      const tx = (async (text: string, params?: unknown[]) => (await client.query(text, params)).rows) as typeof q;
+      const out = await fn(tx);
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    }
+  } finally {
+    client.release();
+  }
+};
+
+/** Advisory-lock key for the daily claim; transaction-scoped, so it cannot leak through a pooled backend. */
+export const DAY_RUN_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtextextended('aive:mcp-probe-day-run', 0))";
+
+export interface DailyRunRecord {
+  worker: 'probe-mcp-endpoints'; mode: 'daily';
+  outcome: InvocationOutcome; probeRunId: string | null; scanRunId: string | null; invocation: number | null;
+  storedBefore: number; storedAfter: number; remainingAfter: number;
+  deadlineHit: boolean; continuationRequested: boolean; maxInvocations: number; errors: number;
+  detail: string;
+}
+
+export interface DailyDependencies extends ProbeExecutionDependencies {
+  transaction: TransactionRunner;
+  /** Heartbeat timer; injectable so tests run without real intervals. Returns a stop function. */
+  every?: (ms: number, fn: () => void) => () => void;
+}
+
+const defaultDailyDependencies: DailyDependencies = { ...defaultDependencies, transaction: defaultTransaction };
+
+/** Count rows stored for a run (REACHABILITY), and how many of them recorded a sent request. */
+async function storedTally(query: typeof q, runId: string): Promise<{ rows: number; attempted: number }> {
+  const r = await query<{ rows: string; attempted: string }>(
+    `SELECT count(*)::text AS rows, count(*) FILTER (WHERE probe_method IS NOT NULL)::text AS attempted
+       FROM mcp_endpoint_probes WHERE probe_run_id = $1 AND observation_kind = 'REACHABILITY'`,
+    [runId],
+  );
+  return { rows: Number(r[0]?.rows ?? 0), attempted: Number(r[0]?.attempted ?? 0) };
+}
+
+/** Close any earlier UTC day's run still RUNNING. Counts come from stored rows; never COMPLETE. */
+async function closeEarlierDays(tx: typeof q, todayStart: string): Promise<string[]> {
+  const stale = await tx<{ id: string; eligible: number }>(
+    `SELECT id, eligible_endpoint_count AS eligible FROM mcp_probe_runs
+      WHERE state = 'RUNNING' AND scheduled_for IS NOT NULL AND scheduled_for < $1
+        AND scheduled_for = date_trunc('day', scheduled_for AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
+    [todayStart],
+  );
+  for (const run of stale) {
+    const t = await storedTally(tx, run.id);
+    const c = dayRunCounts({ universe: Math.max(run.eligible, t.rows), storedRows: t.rows, storedAttempted: t.attempted, lostThisInvocation: 0, lostAttempted: 0 });
+    await updateProbeRun(run.id, t.rows > 0 ? 'PARTIAL' : 'FAILED', c, 'DAY_ENDED_INCOMPLETE', tx);
+    console.log(`::warning title=Probe day run closed incomplete::run ${run.id} ended its UTC day with ${c.eligible - c.persisted} of ${c.eligible} endpoints unprobed`);
+  }
+  return stale.map((s) => s.id);
+}
+
+/**
+ * One invocation of the resumable daily run. Exactly one invocation may work a day at a time; each one claims,
+ * probes what is still missing until its deadline, records honest counts and leaves the run COMPLETE or RUNNING.
+ */
+export async function probeMcpEndpointsDaily(
+  dependencies: DailyDependencies = defaultDailyDependencies,
+  provenance: ProbeRunProvenance = provenanceFromEnvironment(),
+): Promise<DailyRunRecord> {
+  const startedAt = dependencies.now();
+  const startMs = startedAt.getTime();
+  const todayStart = utcDayStart(startMs);
+  const deadlineMinutes = deadlineMinutesFrom(process.env.PROBE_DEADLINE_MINUTES, DAILY_DEADLINE_MINUTES_DEFAULT);
+  const deadlineAtMs = startMs + deadlineMinutes * 60_000;
+  const maxInvocations = maxInvocationsFrom(process.env.PROBE_MAX_INVOCATIONS_PER_DAY);
+  const record: DailyRunRecord = {
+    worker: 'probe-mcp-endpoints', mode: 'daily', outcome: 'ERROR', probeRunId: null, scanRunId: null,
+    invocation: null, storedBefore: 0, storedAfter: 0, remainingAfter: 0, deadlineHit: false,
+    continuationRequested: false, maxInvocations, errors: 0, detail: '',
+  };
+  if (process.env.PROBE_LIMIT !== undefined && process.env.PROBE_LIMIT.trim() !== '') {
+    throw new Error('PROBE_LIMIT is a smoke-run cap and is refused in daily mode (a capped day run could never be COMPLETE); use PROBE_RUN_MODE=single');
+  }
+
+  // ── 1. Claim (one short transaction under the advisory lock) ──
+  const claim = await dependencies.transaction(async (tx) => {
+    await tx(DAY_RUN_LOCK_SQL);
+    const nowMs = dependencies.now().getTime();
+    const open = await tx<{ id: string; status: string | null; finished_at: string | null }>(
+      `SELECT id, status, finished_at::text FROM scan_runs WHERE finished_at IS NULL AND status LIKE 'batch running run=%'`,
+    );
+    // Presumed-dead owners are closed visibly before anything else is decided.
+    const deadOwners = open.filter((b) => !isLiveOwner(b, nowMs));
+    for (const b of deadOwners) {
+      const p = parseBatchStatus(b.status);
+      await tx(`UPDATE scan_runs SET finished_at = now(), status = $2 WHERE id = $1 AND finished_at IS NULL`,
+        [b.id, p ? batchStatus('abandoned', p.runId, p.invocation, new Date(p.heartbeatMs).toISOString(), 'reason=no_heartbeat') : 'batch abandoned unparseable']);
+      console.log(`::warning title=Probe batch abandoned::an earlier invocation stopped heartbeating (scan_run ${b.id}); its unprobed endpoints are re-queued`);
+    }
+    const liveOpen = open.filter((b) => isLiveOwner(b, nowMs));
+    if (liveOpen.length === 0) await closeEarlierDays(tx, todayStart);
+    const todays = await tx<{ id: string; state: string }>(
+      `SELECT id, state FROM mcp_probe_runs WHERE scheduled_for = $1 ORDER BY started_at DESC LIMIT 1`, [todayStart],
+    );
+    const today = todays[0] ?? null;
+    let invocationsSoFar = 0;
+    if (today) {
+      const inv = await tx<{ n: string }>(`SELECT count(*)::text AS n FROM scan_runs WHERE status LIKE $1`, [`batch % run=${today.id} %`]);
+      invocationsSoFar = Number(inv[0]?.n ?? 0);
+    }
+    const decision = decideClaim({ openBatches: liveOpen, today, invocationsSoFar, maxInvocations, nowMs });
+    if (decision.kind === 'MAX_INVOCATIONS') {
+      const t = await storedTally(tx, decision.runId);
+      const elig = await tx<{ eligible: number }>(`SELECT eligible_endpoint_count AS eligible FROM mcp_probe_runs WHERE id = $1`, [decision.runId]);
+      const c = dayRunCounts({ universe: Math.max(elig[0]?.eligible ?? 0, t.rows), storedRows: t.rows, storedAttempted: t.attempted, lostThisInvocation: 0, lostAttempted: 0 });
+      await updateProbeRun(decision.runId, t.rows > 0 ? 'PARTIAL' : 'FAILED', c, 'MAX_INVOCATIONS_REACHED', tx);
+      return { decision, scanRunId: null as string | null, runId: decision.runId };
+    }
+    if (decision.kind !== 'ADOPT' && decision.kind !== 'OPEN') return { decision, scanRunId: null as string | null, runId: null as string | null };
+    let runId: string;
+    if (decision.kind === 'OPEN') {
+      runId = await openProbeRun(startedAt, { ...provenance, scheduledFor: todayStart }, tx);
+    } else {
+      runId = decision.runId;
+    }
+    const hb = new Date(dependencies.now().getTime()).toISOString();
+    const ins = await tx<{ id: string }>(`INSERT INTO scan_runs (started_at, status) VALUES ($1, $2) RETURNING id`,
+      [startedAt.toISOString(), batchStatus('running', runId, decision.invocation, hb)]);
+    return { decision, scanRunId: ins[0]?.id ?? null, runId };
+  });
+
+  record.probeRunId = claim.runId;
+  record.scanRunId = claim.scanRunId;
+  const d = claim.decision;
+  if (d.kind === 'OWNED_ELSEWHERE') {
+    record.outcome = 'OWNED_ELSEWHERE';
+    record.detail = `invocation ${d.ownerInvocation} of run ${d.ownerRunId} holds a live lease; this invocation did no work`;
+    console.log(`[probe-mcp-endpoints] ${record.detail}`);
+    return record;
+  }
+  if (d.kind === 'ALREADY_COMPLETE') {
+    record.outcome = 'ALREADY_COMPLETE'; record.detail = `today's run ${d.runId} is already COMPLETE`;
+    console.log(`[probe-mcp-endpoints] ${record.detail}`);
+    return record;
+  }
+  if (d.kind === 'DAY_CLOSED') {
+    record.outcome = 'DAY_CLOSED'; record.detail = `today's run ${d.runId} is ${d.state}; it is not reopened`;
+    console.log(`::error title=Probe day run closed::${record.detail}`);
+    return record;
+  }
+  if (d.kind === 'MAX_INVOCATIONS') {
+    record.outcome = 'MAX_INVOCATIONS';
+    record.detail = `run ${d.runId} used ${d.invocations} of ${maxInvocations} invocations without finishing; closed PARTIAL (MAX_INVOCATIONS_REACHED)`;
+    console.log(`::error title=Probe day run hit its invocation ceiling::${record.detail}`);
+    return record;
+  }
+  if (!claim.runId || !claim.scanRunId) throw new Error('daily claim returned no run or batch identity; refusing to probe');
+  const runId = claim.runId;
+  const scanRunId = claim.scanRunId;
+  const invocation = d.invocation;
+  record.invocation = invocation;
+
+  // ── 2. Heartbeat / ownership ──
+  let ownershipLost = false;
+  let lastHeartbeatOkMs = dependencies.now().getTime();
+  let inFlightHeartbeat: Promise<void> | null = null;
+  const heartbeat = (): Promise<void> => {
+    if (ownershipLost) return Promise.resolve();
+    if (!inFlightHeartbeat) inFlightHeartbeat = writeHeartbeat().finally(() => { inFlightHeartbeat = null; });
+    return inFlightHeartbeat;
+  };
+  /* Checked before EVERY dispatch. A worker that resumes after a long freeze (event loop blocked, host paused)
+     re-verifies its lease before sending anything new, so a superseded owner's duplicate requests are limited
+     to the ones already in flight when it froze. */
+  let selfFenced = false;
+  const shouldStop = async (): Promise<boolean> => {
+    if (ownershipLost || selfFenced) return true;
+    if (dependencies.now().getTime() - lastHeartbeatOkMs > HEARTBEAT_MS) await heartbeat();
+    if (!ownershipLost && dependencies.now().getTime() - lastHeartbeatOkMs > SELF_FENCE_MS) {
+      selfFenced = true;
+      console.log(`::error title=Probe self-fenced::no heartbeat confirmed for ${Math.round(SELF_FENCE_MS / 60_000)} min; this invocation stops dispatching before its lease can be taken over`);
+    }
+    return ownershipLost || selfFenced;
+  };
+  const writeHeartbeat = async (): Promise<void> => {
+    try {
+      const rows = await dependencies.query<{ id: string }>(
+        `UPDATE scan_runs SET status = $2 WHERE id = $1 AND finished_at IS NULL AND status LIKE 'batch running run=%' RETURNING id`,
+        [scanRunId, batchStatus('running', runId, invocation, dependencies.now().toISOString())],
+      );
+      if (rows.length > 0) lastHeartbeatOkMs = dependencies.now().getTime();
+      if (rows.length === 0) {
+        ownershipLost = true;
+        console.log(`::error title=Probe lease lost::scan_run ${scanRunId} was taken over (presumed dead); this invocation stops dispatching`);
+      }
+    } catch (err) {
+      // A failed heartbeat is not proof of lost ownership; the next one decides. Logged, never silent.
+      console.warn('[probe-mcp-endpoints] heartbeat write failed:', err instanceof Error ? err.message : err);
+    }
+  };
+  const every = dependencies.every ?? ((ms: number, fn: () => void) => { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); });
+  const stopTimer = every(HEARTBEAT_MS, () => { void heartbeat(); });
+
+  try {
+    // ── 3. Remaining work ──
+    const selection = await loadEligibleEndpoints(dependencies.query);
+    const doneRows = await dependencies.query<{ server_id: string; endpoint_url: string }>(
+      `SELECT server_id::text, endpoint_url FROM mcp_endpoint_probes WHERE probe_run_id = $1 AND observation_kind = 'REACHABILITY'`,
+      [runId],
+    );
+    const done = new Set(doneRows.map((r) => endpointKey({ serverId: r.server_id, url: r.endpoint_url })));
+    const plan = planRemaining(selection.items, done);
+    const before = await storedTally(dependencies.query, runId);
+    record.storedBefore = before.rows;
+    await updateProbeRun(runId, 'RUNNING', dayRunCounts({ universe: plan.universe, storedRows: before.rows, storedAttempted: before.attempted, lostThisInvocation: 0, lostAttempted: 0 }), null, dependencies.query);
+    const needed = invocationsNeeded(plan.universe, deadlineMinutes);
+    console.log(`[probe-mcp-endpoints] daily run ${runId} invocation ${invocation}/${maxInvocations}: universe ${plan.universe}, stored ${before.rows}, remaining ${plan.remaining.length} (${plan.removedSinceStored} stored endpoint(s) no longer eligible); deadline ${deadlineMinutes} min; ~${needed} invocation(s) needed for a full day at the measured rate`);
+    if (needed > maxInvocations) {
+      console.log(`::warning title=Probe invocation budget insufficient::~${needed} invocations of ${deadlineMinutes} min are needed for ${plan.universe} endpoints but at most ${maxInvocations} are allowed per day; the day will end PARTIAL`);
+    }
+
+    // ── 4. Probe until done, deadline or lost lease ──
+    const r = await dispatchProbes(plan.remaining, runId, dependencies, {
+      deadlineAtMs, shouldStop, onFlushed: heartbeat, resumed: true,
+      chunkSize: DAILY_INSERT_CHUNK, maxPendingMs: DAILY_MAX_PENDING_MS,
+    });
+    record.deadlineHit = r.deadlineHit;
+    record.errors = r.errors;
+
+    // ── 5. Honest counts from stored rows + this invocation's losses ──
+    const after = await storedTally(dependencies.query, runId);
+    record.storedAfter = after.rows;
+    const stillMissing = plan.remaining.length - (after.rows - before.rows);
+    record.remainingAfter = Math.max(0, stillMissing);
+    const counts = dayRunCounts({ universe: plan.universe, storedRows: after.rows, storedAttempted: after.attempted, lostThisInvocation: r.lost, lostAttempted: r.lostAttempted });
+    const state = ownershipLost ? 'RUNNING' : finishState(record.remainingAfter, r.lost);
+    if (!ownershipLost) {
+      await updateProbeRun(runId, state, counts, r.errors > 0 ? 'PROBE_ROW_PERSISTENCE_FAILED' : null, dependencies.query);
+    }
+    const classStr = Object.entries(r.byClass).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k}=${v}`).join(' ');
+    const reason = ownershipLost ? 'lease_lost' : selfFenced ? 'self_fenced' : state === 'COMPLETE' ? 'complete' : r.deadlineHit ? 'deadline' : r.errors > 0 ? 'persistence_errors' : 'incomplete';
+    await dependencies.query(
+      `UPDATE scan_runs SET finished_at = now(), servers_returned = $2, status = $3 WHERE id = $1 AND finished_at IS NULL`,
+      [scanRunId, after.rows - before.rows, batchStatus(ownershipLost ? 'superseded' : 'done', runId, invocation, dependencies.now().toISOString(),
+        `state=${state} probed=${r.completed} stored=${after.rows - before.rows} remaining=${record.remainingAfter} reason=${reason} ${classStr}`)],
+    );
+    record.outcome = state === 'COMPLETE' ? 'COMPLETE' : 'CONTINUE';
+    record.continuationRequested = record.outcome === 'CONTINUE' && !ownershipLost && invocation < maxInvocations;
+    record.detail = `run ${runId} ${state}: stored ${before.rows} -> ${after.rows}, remaining ${record.remainingAfter}, reason ${reason}`;
+    if (record.outcome === 'CONTINUE' && invocation >= maxInvocations) {
+      console.log(`::error title=Probe day run out of invocations::${record.detail}; no continuation is allowed, the next claim closes it PARTIAL`);
+    }
+    console.log(`[probe-mcp-endpoints] ${record.detail}`);
+    return record;
+  } catch (err) {
+    record.outcome = 'ERROR';
+    record.detail = err instanceof Error ? err.message : String(err);
+    try {
+      await dependencies.query(
+        `UPDATE scan_runs SET finished_at = now(), status = $2 WHERE id = $1 AND finished_at IS NULL`,
+        [scanRunId, batchStatus('error', runId, invocation, dependencies.now().toISOString(), `detail=${record.detail.slice(0, 200)}`)],
+      );
+    } catch (closeErr) {
+      // The batch stays 'running'; with no heartbeat the next claim marks it abandoned. Recoverable, visible.
+      console.error('[probe-mcp-endpoints] could not close the batch row:', closeErr instanceof Error ? closeErr.message : closeErr);
+    }
+    throw err;
+  } finally {
+    stopTimer();
+  }
+}
+
+/** Write the run record for the workflow's post-step, and the continuation output. Never throws. */
+function writeRunArtifacts(record: DailyRunRecord): void {
+  try {
+    const path = process.env.RUN_RECORD_PATH;
+    if (path) writeFileSync(path, JSON.stringify(record));
+    const out = process.env.GITHUB_OUTPUT;
+    if (out) appendFileSync(out, `continuation=${record.continuationRequested ? 'true' : 'false'}\noutcome=${record.outcome}\n`);
+  } catch (err) {
+    console.error('[probe-mcp-endpoints] could not write run artifacts:', err instanceof Error ? err.message : err);
+  }
+}
+
 // ── standalone runner (also the GHA daily-workflow entrypoint) ──────────────
 if (require.main === module) {
-  probeMcpEndpoints()
-    .then(async (r) => {
-      await assertProbeFreshness();
-      await endIngestPool();
-      process.exit(r.errors > 0 ? 1 : 0);
-    })
-    .catch(async (e) => { console.error(e); await endIngestPool(); process.exit(1); });
+  const mode = (process.env.PROBE_RUN_MODE ?? 'single').trim();
+  if (mode === 'daily') {
+    runWorkerMain('probe-mcp-endpoints', () => probeMcpEndpointsDaily())
+      .then(async (record) => {
+        writeRunArtifacts(record);
+        if (record.outcome === 'COMPLETE' || record.outcome === 'CONTINUE') await assertProbeFreshness();
+        await endIngestPool();
+        process.exit(exitCodeFor(record.outcome, record.errors));
+      })
+      .catch(async (e) => {
+        console.error(e);
+        writeRunArtifacts({ worker: 'probe-mcp-endpoints', mode: 'daily', outcome: 'ERROR', probeRunId: null, scanRunId: null, invocation: null, storedBefore: 0, storedAfter: 0, remainingAfter: 0, deadlineHit: false, continuationRequested: false, maxInvocations: 0, errors: 1, detail: e instanceof Error ? e.message : String(e) });
+        await endIngestPool();
+        process.exit(1);
+      });
+  } else if (mode === 'single') {
+    runWorkerMain('probe-mcp-endpoints', () => probeMcpEndpoints())
+      .then(async (r) => {
+        const path = process.env.RUN_RECORD_PATH;
+        if (path) {
+          try { writeFileSync(path, JSON.stringify({ worker: 'probe-mcp-endpoints', mode: 'single', outcome: r.deadlineHit ? 'PARTIAL' : r.errors > 0 ? 'ERROR' : 'COMPLETE', probeRunId: r.probeRunId, written: r.written })); }
+          catch (err) { console.error('[probe-mcp-endpoints] could not write run record:', err instanceof Error ? err.message : err); }
+        }
+        await assertProbeFreshness();
+        await endIngestPool();
+        process.exit(r.errors > 0 || r.deadlineHit ? 1 : 0);
+      })
+      .catch(async (e) => { console.error(e); await endIngestPool(); process.exit(1); });
+  } else {
+    console.error(`[probe-mcp-endpoints] PROBE_RUN_MODE=${JSON.stringify(mode)} is not 'single' or 'daily'`);
+    process.exit(1);
+  }
 }
