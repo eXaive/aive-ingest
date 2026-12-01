@@ -40,3 +40,32 @@ export function postedNothingMessage(accounts: ReturnType<typeof postedNothingAc
   return 'POSTED_NOTHING_24H: ' + accounts.map(a => `${a.handle} (fed by ${a.workers.join(' + ')})`).join('; ')
     + ' had 0 confirmed posts in the last 24 hours';
 }
+
+/**
+ * Formats that must keep appearing even while another format on the same account keeps posting. POSTED_NOTHING_24H
+ * cannot see that: from 2026-11-27 the Daily Post video stood down every day (green runs) while text cards kept
+ * mr.agent.infrastructure "posting". The limit tolerates one dropped or late GitHub run (normal gaps are up to ~50 h)
+ * and alarms on the second missing day.
+ */
+export const DAILY_FORMAT_EXPECTATIONS = [
+  { accountId: '09726d10-857d-468f-8e01-b70361c17fa1', handle: 'mr.agent.infrastructure', purpose: 'daily-video',
+    label: 'daily explainer video', limitHours: 60, workers: ['Broadcast Daily Post'] },
+] as const;
+
+export const FORMAT_LAST_CONFIRMED_SQL = `select account_id::text as account_id, purpose, max(confirmed_at) as last_confirmed
+  from broadcast_publication_attempts where account_id = any($1::uuid[]) and purpose = any($2::text[])
+  and state = 'confirmed_published' group by account_id, purpose`;
+
+type FormatRow = { account_id: string; purpose: string; last_confirmed: string | Date | null };
+
+/** One FORMAT_SILENT line naming each expected format with no confirmed post inside its limit, or null. */
+export function silentFormatMessage(rows: readonly FormatRow[], now = Date.now()): string | null {
+  const silent = DAILY_FORMAT_EXPECTATIONS.flatMap(e => {
+    const row = rows.find(r => r.account_id === e.accountId && r.purpose === e.purpose);
+    const at = row?.last_confirmed ? new Date(row.last_confirmed).getTime() : NaN;
+    if (Number.isFinite(at) && now - at <= e.limitHours * 3_600_000) return [];
+    const last = Number.isFinite(at) ? `last confirmed ${new Date(at).toISOString()} (${Math.floor((now - at) / 3_600_000)}h ago)` : 'never confirmed';
+    return [`${e.handle} ${e.label} (fed by ${e.workers.join(' + ')}): ${last}, limit ${e.limitHours}h`];
+  });
+  return silent.length ? 'FORMAT_SILENT: ' + silent.join('; ') : null;
+}

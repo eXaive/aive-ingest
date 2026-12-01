@@ -1,5 +1,5 @@
 /** Reconciliation only: confirmPublished performs GET status reads and this file has no provider create call. */
-import { q,endIngestPool } from '../lib/ingest/db';import{confirmPublished,PublishNotConfirmed}from'../lib/broadcast/publishConfirm';import{markConfirmed,markConfirmationFailed,touchConfirmationPending}from'../lib/broadcast/publicationAttempts';import{DAILY_POSTING_ACCOUNTS,POSTED_LAST_24H_SQL,postedNothingAccounts,postedNothingMessage,pausedAccountsNote}from'../lib/broadcast/dailyPostingAccounts';
+import { q,endIngestPool } from '../lib/ingest/db';import{confirmPublished,PublishNotConfirmed}from'../lib/broadcast/publishConfirm';import{markConfirmed,markConfirmationFailed,touchConfirmationPending}from'../lib/broadcast/publicationAttempts';import{DAILY_POSTING_ACCOUNTS,POSTED_LAST_24H_SQL,postedNothingAccounts,postedNothingMessage,pausedAccountsNote,DAILY_FORMAT_EXPECTATIONS,FORMAT_LAST_CONFIRMED_SQL,silentFormatMessage}from'../lib/broadcast/dailyPostingAccounts';
 /** Generic (TikTok-era) BLOTATO reconciliation candidates. Runs as the scoped `aive_ingest` role, which may read ONLY
  * broadcast_publication_attempts (it holds no privilege on broadcast_accounts in the hosted schema), so every predicate
  * uses columns of that table alone.
@@ -22,5 +22,8 @@ export async function main(){const key=providerKey();const rows=await q<{id:stri
   // After reconciling: an account that should post every day but has 0 confirmed posts in 24 h fails the run.
   const counted=await q<{account_id:string;n:number}>(POSTED_LAST_24H_SQL,[DAILY_POSTING_ACCOUNTS.map(a=>a.accountId)]);
   const paused=pausedAccountsNote();if(paused)console.log(paused);
-  return postedNothingMessage(postedNothingAccounts(counted))}
+  // A format that went silent behind another format that still posts (the 2026-11 Daily Post video) also fails the run.
+  const formats=await q<{account_id:string;purpose:string;last_confirmed:string|null}>(FORMAT_LAST_CONFIRMED_SQL,[DAILY_FORMAT_EXPECTATIONS.map(e=>e.accountId),DAILY_FORMAT_EXPECTATIONS.map(e=>e.purpose)]);
+  const failures=[postedNothingMessage(postedNothingAccounts(counted)),silentFormatMessage(formats)].filter(Boolean);
+  return failures.length?failures.join('\n'):null}
 if(require.main===module)main().then(async failure=>{await endIngestPool();if(failure){console.error(failure);process.exit(1)}}).catch(async error=>{console.error(error instanceof Error?error.message:error);await endIngestPool();process.exit(1)});

@@ -50,6 +50,7 @@ import { q, endIngestPool } from '../lib/ingest/db';
 import { confirmPublished, submissionIdFor } from '../lib/broadcast/publishConfirm';
 import { claimPublication, nextPublicationSlot, markConfirmationPending, markConfirmed, markConfirmationFailed, touchConfirmationPending, stalledAttemptMessage } from '../lib/broadcast/publicationAttempts';
 import { isPromoDay, topicPoolPredicate } from '../lib/broadcast/promoRotation';
+import { postingCountsToday } from '../lib/broadcast/dailyCapacity';
 import { assertNewsPublishable, assertRetryAuthorized, isNewsTopic, loadNewsApproval, verifyNewsMedia } from '../lib/broadcast/newsApproval';
 
 /* mister.mcp.a2a — broadcast_accounts.id. The OTHER TWO CONNECTED ACCOUNTS
@@ -188,27 +189,9 @@ const MAX_POSTS_PER_DAY = 3;
  *     hand, which the queue columns cannot see.
  */
 async function standDownReason(): Promise<string | null> {
-  const [jobs] = await q<{ n: string }>(
-    `SELECT count(*)::text AS n FROM (
-       SELECT 'job:' || j.id::text AS capacity_key FROM broadcast_job_accounts ja
-       JOIN broadcast_jobs j ON j.id = ja.job_id WHERE ja.account_id = $1
-       AND j.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AND j.status IN ('posted','pending_api')
-       UNION SELECT 'attempt:' || a.id::text FROM broadcast_publication_attempts a
-       WHERE a.account_id = $1 AND ((a.capacity_day = (now() AT TIME ZONE 'UTC')::date
-       AND a.state IN ('reserved','confirmed_published')) OR a.state IN ('submitting','provider_accepted','confirmation_pending','outcome_unknown'))
-       AND NOT EXISTS (SELECT 1 FROM broadcast_jobs j WHERE j.id=a.job_id AND j.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AND j.status IN ('posted','pending_api'))
-     ) capacity`,
-    [MISTER_MCP_A2A],
-  );
-  const [queue] = await q<{ videos: string; cards: string }>(
-    `SELECT
-       count(*) FILTER (WHERE used_at        >= date_trunc('day', now() AT TIME ZONE 'UTC'))::text AS videos,
-       count(*) FILTER (WHERE card_posted_at >= date_trunc('day', now() AT TIME ZONE 'UTC'))::text AS cards
-       FROM broadcast_topic_queue`,
-  );
-  const total = Number(jobs?.n ?? '0');
-  const videos = Number(queue?.videos ?? '0');
-  const cards = Number(queue?.cards ?? '0');
+  /* Counted by the day each post was handed to the provider, never by the day it was confirmed:
+     lib/broadcast/dailyCapacity.ts (a late confirmation double-counted yesterday's intro, 2026-11-25..29). */
+  const { total, videos, cards } = await postingCountsToday(q, MISTER_MCP_A2A);
   console.log(`[broadcast-daily] today so far — videos=${videos} cards=${cards} total_jobs=${total} (ceiling ${MAX_POSTS_PER_DAY})`);
 
   if (videos > 0) return 'a video has already gone out today';

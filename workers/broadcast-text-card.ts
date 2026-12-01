@@ -41,6 +41,7 @@ import { q, endIngestPool } from '../lib/ingest/db';
 import { confirmPublished, submissionIdFor } from '../lib/broadcast/publishConfirm';
 import { claimPublication, nextPublicationSlot, markConfirmationPending, markConfirmed, markConfirmationFailed, touchConfirmationPending, stalledAttemptMessage } from '../lib/broadcast/publicationAttempts';
 import { topicPoolPredicate } from '../lib/broadcast/promoRotation';
+import { postingCountsToday } from '../lib/broadcast/dailyCapacity';
 import { isNewsTopic } from '../lib/broadcast/newsApproval';
 
 /* mister.mcp.a2a. The other two connected accounts (vice.marshal.kyli,
@@ -148,30 +149,10 @@ export async function nextTopic(forceName: string | null): Promise<TopicRow | nu
  * queue's own markers (used_at for video, card_posted_at for cards) do the
  * attribution. Both are written only after a confirmed post.
  */
-async function postingCountsToday(): Promise<{ total: number; cards: number; videos: number }> {
-  const [jobs] = await q<{ n: string }>(
-    `SELECT count(*)::text AS n FROM (
-       SELECT 'job:' || j.id::text AS capacity_key FROM broadcast_job_accounts ja
-       JOIN broadcast_jobs j ON j.id = ja.job_id WHERE ja.account_id = $1
-       AND j.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AND j.status IN ('posted','pending_api')
-       UNION SELECT 'attempt:' || a.id::text FROM broadcast_publication_attempts a
-       WHERE a.account_id = $1 AND ((a.capacity_day = (now() AT TIME ZONE 'UTC')::date
-       AND a.state IN ('reserved','confirmed_published')) OR a.state IN ('submitting','provider_accepted','confirmation_pending','outcome_unknown'))
-       AND NOT EXISTS (SELECT 1 FROM broadcast_jobs j WHERE j.id=a.job_id AND j.created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AND j.status IN ('posted','pending_api'))
-     ) capacity`,
-    [MISTER_MCP_A2A],
-  );
-  const [queue] = await q<{ cards: string; videos: string }>(
-    `SELECT
-       count(*) FILTER (WHERE card_posted_at >= date_trunc('day', now() AT TIME ZONE 'UTC'))::text AS cards,
-       count(*) FILTER (WHERE used_at        >= date_trunc('day', now() AT TIME ZONE 'UTC'))::text AS videos
-       FROM broadcast_topic_queue`,
-  );
-  return {
-    total: Number(jobs?.n ?? '0'),
-    cards: Number(queue?.cards ?? '0'),
-    videos: Number(queue?.videos ?? '0'),
-  };
+async function postingCountsTodayForAccount(): Promise<{ total: number; cards: number; videos: number }> {
+  /* Shared with Daily Post: counted by the day each post was handed to the provider, never by the day it was
+     confirmed (lib/broadcast/dailyCapacity.ts). */
+  return postingCountsToday(q, MISTER_MCP_A2A);
 }
 
 /**
@@ -312,7 +293,7 @@ export async function main(): Promise<void> {
   /* The caps exiting 0 is the point: a cap doing its job is not a failure, and
      a red run for "we already posted enough today" is how a red run stops
      meaning anything. */
-  const counts = await postingCountsToday();
+  const counts = await postingCountsTodayForAccount();
   console.log(
     `[broadcast-card] today so far — videos=${counts.videos} cards=${counts.cards} total_jobs=${counts.total} ` +
     `(caps: ${MAX_CARDS_PER_DAY} cards, ${MAX_POSTS_PER_DAY} total)`,

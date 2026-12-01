@@ -13,18 +13,20 @@ const src = (f: string) => readFileSync(path.join(__dirname, '..', f), 'utf8').r
 const calls: { text: string; params?: unknown[] }[] = [];
 let candidates: { id: string; provider_submission_id: string }[] = [];
 let posted24h: { account_id: string; n: number }[] = [];
+let formatRows: { account_id: string; purpose: string; last_confirmed: string | null }[] = [];
 const dbPath = require.resolve('../lib/ingest/db');
 require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: {
   q: async (text: string, params?: unknown[]) => { calls.push({ text, params });
     if (/from broadcast_publication_attempts where state in/.test(text)) return candidates;
     if (/count\(\*\)::int as n/.test(text)) return posted24h;
+    if (/max\(confirmed_at\) as last_confirmed/.test(text)) return formatRows;
     return []; },
   endIngestPool: async () => {},
 } } as unknown as NodeModule;
 
 // Required (not imported) so they load after the fake database above.
 const { stalledAttemptMessage, STALL_AFTER_MS } = require('../lib/broadcast/publicationAttempts') as typeof import('../lib/broadcast/publicationAttempts');
-const { DAILY_POSTING_ACCOUNTS, PAUSED_POSTING_ACCOUNTS, POSTED_LAST_24H_SQL, postedNothingAccounts, postedNothingMessage, pausedAccountsNote } = require('../lib/broadcast/dailyPostingAccounts') as typeof import('../lib/broadcast/dailyPostingAccounts');
+const { DAILY_POSTING_ACCOUNTS, PAUSED_POSTING_ACCOUNTS, POSTED_LAST_24H_SQL, postedNothingAccounts, postedNothingMessage, pausedAccountsNote, DAILY_FORMAT_EXPECTATIONS, FORMAT_LAST_CONFIRMED_SQL, silentFormatMessage } = require('../lib/broadcast/dailyPostingAccounts') as typeof import('../lib/broadcast/dailyPostingAccounts');
 
 async function main() {
   // 1. Stall rule.
@@ -82,6 +84,7 @@ async function main() {
   const { main: reconcile } = require('../workers/reconcile-broadcast-publications');
   candidates = [{ id: 'f578909f', provider_submission_id: '76777274' }];
   posted24h = [{ account_id: byHandle['mr.agent.infrastructure'], n: 3 }];
+  formatRows = [{ account_id: byHandle['mr.agent.infrastructure'], purpose: 'daily-video', last_confirmed: new Date(Date.now() - 2 * H).toISOString() }];
   const logged: string[] = [], log = console.log; console.log = (...a: unknown[]) => { logged.push(a.join(' ')); };
   const failure = await reconcile();
   console.log = log;
@@ -92,8 +95,30 @@ async function main() {
   assert.match(failure, /^POSTED_NOTHING_24H: vice\.marshal\.kyli \(fed by Broadcast Quiz Card \(GTA\)\) had 0/);
   posted24h = DAILY_POSTING_ACCOUNTS.map(a => ({ account_id: a.accountId, n: 1 })); candidates = [];
   assert.equal(await reconcile(), null, 'every account posted: run succeeds');
+  // The 2026-11 pattern: cards keep the account posting, the video has been silent for days -> the run fails.
+  formatRows = [{ account_id: byHandle['mr.agent.infrastructure'], purpose: 'daily-video', last_confirmed: new Date(Date.now() - 70 * H).toISOString() }];
+  assert.match(String(await reconcile()), /^FORMAT_SILENT: mr\.agent\.infrastructure daily explainer video \(fed by Broadcast Daily Post\): last confirmed .*\(70h ago\), limit 60h$/);
+  posted24h = []; const twoFailures = String(await reconcile());
+  assert.ok(twoFailures.includes('POSTED_NOTHING_24H:') && twoFailures.includes('\nFORMAT_SILENT:'), 'both failures are reported, one per line');
+  assert.deepEqual(calls.filter(c => c.text === FORMAT_LAST_CONFIRMED_SQL).at(-1)!.params, [[byHandle['mr.agent.infrastructure']], ['daily-video']]);
+  console.log('PASS reconciler: a format silent behind another posting format (the Nov 2026 Daily Post video) fails the run');
   assert.match(src('workers/reconcile-broadcast-publications.ts'), /main\(\)\.then\(async failure=>\{await endIngestPool\(\);if\(failure\)\{console\.error\(failure\);process\.exit\(1\)\}\}\)/);
   console.log('PASS reconciler: confirms published posts (GET only), names paused accounts, then exits non-zero naming any active account silent for 24 h');
+
+  // 4b. Silent-format rule in isolation (the limit tolerates one dropped GitHub run, ~50 h).
+  const vid = byHandle['mr.agent.infrastructure'], NOWF = Date.parse('2026-11-29T23:00:00Z');
+  const row = (iso: string | null) => [{ account_id: vid, purpose: 'daily-video', last_confirmed: iso }];
+  assert.deepEqual(DAILY_FORMAT_EXPECTATIONS.map(e => [e.handle, e.purpose, e.limitHours]), [['mr.agent.infrastructure', 'daily-video', 60]]);
+  assert.ok(daily.includes(`const MISTER_MCP_A2A = '${DAILY_FORMAT_EXPECTATIONS[0].accountId}'`), 'expectation id = Daily Post account');
+  assert.match(FORMAT_LAST_CONFIRMED_SQL, /from broadcast_publication_attempts where/);
+  assert.doesNotMatch(FORMAT_LAST_CONFIRMED_SQL, /broadcast_accounts|broadcast_jobs/, 'aive_ingest may read only the attempts table');
+  assert.equal(silentFormatMessage(row('2026-11-27T22:00:00Z'), NOWF), null, '49 h: one dropped run, tolerated');
+  assert.equal(silentFormatMessage(row('2026-11-27T11:00:00Z'), NOWF), null, 'exactly 60 h: tolerated');
+  assert.match(silentFormatMessage(row('2026-11-26T22:42:00Z'), NOWF)!, /last confirmed 2026-11-26T22:42:00\.000Z \(72h ago\), limit 60h/, 'the real Nov 26 -> Nov 29 gap alarms');
+  assert.match(silentFormatMessage([], NOWF)!, /never confirmed, limit 60h/, 'no row at all alarms');
+  assert.match(silentFormatMessage(row(null), NOWF)!, /never confirmed/);
+  assert.match(silentFormatMessage([{ account_id: vid, purpose: 'text-card', last_confirmed: '2026-11-29T22:00:00Z' }], NOWF)!, /^FORMAT_SILENT/, 'a fresh CARD does not satisfy the video');
+  console.log('PASS silent format: video silent > 60 h fails even while cards post; one dropped run is tolerated');
 
   // 5. Hourly schedule and failure-alert coverage.
   const wf = src('.github/workflows/broadcast-reconcile.yml');

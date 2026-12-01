@@ -41,6 +41,7 @@
     "verify:reconcile-scope": "tsx scripts/verify-reconcile-scope.ts",
     "verify:reconcile-provider-scope": "tsx scripts/verify-reconcile-provider-scope.ts",
     "verify:publication-stall": "tsx scripts/verify-publication-stall.ts",
+    "verify:daily-capacity": "tsx scripts/verify-daily-capacity.ts",
     "publishing:calendar": "tsx workers/publishing-calendar.ts",
     "verify:publishing-calendar-worker": "tsx scripts/verify-publishing-calendar-worker.ts",
     "verify:publishing-calendar-trigger-health": "tsx scripts/verify-publishing-calendar-trigger-health.ts",
