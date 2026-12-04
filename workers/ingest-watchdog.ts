@@ -62,6 +62,12 @@
  *      across several invocations; it is judged on activity and on its UTC day, not on age since start.
  *   3 (amended 2026-11-19) — one failed cache refresh is LATEST_CACHE_REFRESH_FAILED (no longer waits for 3).
  *   9 (amended 2026-11-19) — open daily-run batch rows ('batch running ...') count as well.
+ *  14. PROTOCOL WATCH (2026-12-03) — only when PROTOCOL_WATCH_ENABLED is 'true' (otherwise reported as "disabled by
+ *      configuration", never a breach). The newest finished protocol_watch_runs row: PROTOCOL_WATCH_LATCHED when a
+ *      trial-guard stop rule holds (same latchedStop() the guard uses, honouring PROTOCOL_WATCH_TRIAL_ACK);
+ *      PROTOCOL_WATCH_NOT_RUNNING when no finished run started within PROTOCOL_WATCH_STALE_HOURS (an expired trial
+ *      window, a missing standing authorization or a stopped schedule all look like this). The guard's skips are
+ *      green runs, so this is their alarm. A SUCCEEDED run with 0 observations is healthy (no upstream change).
  *
  * Every breach carries an onset. Breaches whose onset falls inside
  * NEW_WITHIN_HOURS print as NEW, older ones as ONGOING, so a condition that
@@ -95,6 +101,7 @@
 import { q, endIngestPool } from '../lib/ingest/db';
 import { parseLimit } from '../lib/ingest/parseLimit';
 import { runWorkerMain } from '../lib/ingest/hollowGuard';
+import { latchedStop, type TrialRun } from '../lib/protocolWatch/trialGuard';
 
 const DEFAULT_SOURCES = ['mcp-registry'];
 
@@ -362,6 +369,45 @@ export function judgeDayRun(run: DayRunActivity, nowMs: number): Breach | null {
 export function judgeLatestCacheRefresh(component: string, streak: number, threshold: number, latestStartedIso: string | null): Breach | null {
   if (streak === 0 || streak >= threshold) return null;
   return { source: 'mcp-cache', kind: 'LATEST_CACHE_REFRESH_FAILED', detail: `the newest ${component} cache refresh failed (${streak} in a row; escalates at ${threshold}): the figures it should have refreshed are older than the ingest`, since: latestStartedIso };
+}
+
+// ── 2026-12-03 addition: Protocol Watch collection (check 14) ─────────────────
+/** Two 12-hourly slots (01:15Z, 13:15Z) plus GitHub dispatch drift. */
+export const PROTOCOL_WATCH_STALE_HOURS = 30;
+
+export type ProtocolWatchJudgement =
+  | { state: 'DISABLED' | 'HEALTHY'; detail: string }
+  | { state: 'BREACH'; breach: Breach };
+
+/** Pure judgement of protocol_watch_runs receipts (any order; RUNNING rows are ignored). */
+export function judgeProtocolWatch(
+  enabledRaw: string | undefined | null, runs: readonly TrialRun[], nowMs: number, ackRunKey?: string | null,
+  staleHours = PROTOCOL_WATCH_STALE_HOURS,
+): ProtocolWatchJudgement {
+  if (enabledRaw !== 'true') return { state: 'DISABLED', detail: "disabled by configuration (PROTOCOL_WATCH_ENABLED is not 'true')" };
+  const finished = runs.filter((r) => r.status !== 'RUNNING').sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const latest = finished[0];
+  const latch = latchedStop(runs, ackRunKey);
+  if (latch) {
+    const at = latest ? Date.parse(latest.startedAt) : NaN;
+    return { state: 'BREACH', breach: { source: 'protocol-watch', kind: 'PROTOCOL_WATCH_LATCHED',
+      detail: `collector latched by stop rule (${latch.code}): ${latch.reason} Resume needs owner review and PROTOCOL_WATCH_TRIAL_ACK.`,
+      since: Number.isFinite(at) ? isoAt(at) : null } };
+  }
+  if (!latest) {
+    return { state: 'BREACH', breach: { source: 'protocol-watch', kind: 'PROTOCOL_WATCH_NOT_RUNNING', detail: 'collector not running (no finished run has been recorded)', since: null } };
+  }
+  const startedMs = Date.parse(latest.startedAt);
+  if (!Number.isFinite(startedMs)) {
+    return { state: 'BREACH', breach: { source: 'protocol-watch', kind: 'PROTOCOL_WATCH_NOT_RUNNING', detail: `collector state unknown: newest run start is not a time (${latest.startedAt})`, since: null } };
+  }
+  const ageHours = (nowMs - startedMs) / HOUR_MS;
+  if (ageHours > staleHours) {
+    return { state: 'BREACH', breach: { source: 'protocol-watch', kind: 'PROTOCOL_WATCH_NOT_RUNNING',
+      detail: `collector not running (no run for ${Math.floor(ageHours)}h): newest finished run ${latest.runKey} started ${latest.startedAt}, ${latest.status} (limit ${staleHours}h; check the trial window / PROTOCOL_WATCH_STANDING and the Trial guard step summary)`,
+      since: isoAt(startedMs + staleHours * HOUR_MS) } };
+  }
+  return { state: 'HEALTHY', detail: `newest finished run ${latest.runKey} ${latest.status} ${ageHours.toFixed(1)}h ago, ${latest.observationsWritten} observation(s); no stop rule tripped` };
 }
 
 /** Rows counted by check 9: legacy 'running' rows AND open daily-run batch rows. */
@@ -706,6 +752,30 @@ async function main(): Promise<void> {
         if (found.length === 0) console.log(`[ingest-watchdog] mcp-${k.kind}: newest observation ${((Date.now() - (newest ?? 0)) / HOUR_MS).toFixed(1)}h old; no missing UTC day in the last two`);
       } catch (e) {
         breaches.push({ source: `mcp-${k.kind}`, kind: 'OBSERVATION_UNREADABLE', detail: `${k.kind} observation read failed: ${e instanceof Error ? e.message : String(e)}`, since: null });
+      }
+    }
+  }
+
+  // ── 14. Protocol Watch collection ───────────────────────────────────────────
+  {
+    const enabledRaw = process.env.PROTOCOL_WATCH_ENABLED;
+    const off = judgeProtocolWatch(enabledRaw, [], Date.now());
+    if (off.state === 'DISABLED') {
+      console.log(`[ingest-watchdog] protocol-watch: ${off.detail}; not checked`);
+    } else {
+      try {
+        const rows = await q<{ run_key: string; status: TrialRun['status']; observations_written: number; started_iso: string }>(
+          `SELECT run_key, status, observations_written,
+                  to_char(started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS started_iso
+             FROM public.protocol_watch_runs ORDER BY started_at DESC LIMIT 20`,
+        );
+        const runs: TrialRun[] = rows.map((r) => ({ runKey: r.run_key, status: r.status, observationsWritten: Number(r.observations_written) || 0, startedAt: r.started_iso }));
+        const ack = (process.env.PROTOCOL_WATCH_TRIAL_ACK ?? '').trim() || null;
+        const j = judgeProtocolWatch(enabledRaw, runs, Date.now(), ack);
+        if (j.state === 'BREACH') breaches.push(j.breach);
+        else console.log(`[ingest-watchdog] protocol-watch: ${j.detail}`);
+      } catch (e) {
+        breaches.push({ source: 'protocol-watch', kind: 'PROTOCOL_WATCH_RUNS_UNREADABLE', detail: `protocol_watch_runs read failed: ${e instanceof Error ? e.message : String(e)}`, since: null });
       }
     }
   }

@@ -12,8 +12,10 @@ import {
   fullPassRecovering, FULL_PASS_PROGRESS_HOURS, FULL_PASS_RECOVERY_MAX_HOURS, CHANGE_LEDGER_MODE,
   FULL_PASS_STALE_HOURS, CHANGE_LEDGER_STALE_HOURS, SCAN_RUN_ABANDONED_HOURS, SCAN_RUN_LOOKBACK_DAYS,
   TOOL_RUNNING_LIMIT_HOURS, TOOL_STALE_HOURS, PROBE_RUNNING_LIMIT_HOURS, PROBE_STALE_HOURS,
+  judgeProtocolWatch, PROTOCOL_WATCH_STALE_HOURS,
   type CollectionRunRow,
 } from '../workers/ingest-watchdog';
+import type { TrialRun } from '../lib/protocolWatch/trialGuard';
 
 const NOW = Date.parse('2026-11-06T00:30:00Z');
 const H = 3_600_000;
@@ -122,4 +124,50 @@ if (!process.env.WATCHDOG_CHANGE_LEDGER) assert.equal(CHANGE_LEDGER_MODE, 'repor
   console.log('  [9] abandoned scan_runs: open rows past 4h inside the 7-day window are a breach');
 }
 
-console.log('Watchdog checks 6-9 contract: passed');
+// ── 14. Protocol Watch collection (2026-12-03) ────────────────────────────────
+{
+  assert.equal(PROTOCOL_WATCH_STALE_HOURS, 30);
+  const pw = (runKey: string, status: TrialRun['status'], observationsWritten: number, hoursAgo: number): TrialRun =>
+    ({ runKey, status, observationsWritten, startedAt: new Date(NOW - hoursAgo * H).toISOString() });
+  const kindOf = (j: ReturnType<typeof judgeProtocolWatch>) => (j.state === 'BREACH' ? j.breach.kind : j.state);
+
+  // Disabled: never a breach, whatever the receipts say.
+  for (const off of [undefined, '', 'false', 'TRUE', ' true']) {
+    const j = judgeProtocolWatch(off, [pw('s1', 'FAILED', 0, 400)], NOW);
+    assert.equal(j.state, 'DISABLED', `enabled=${JSON.stringify(off)}`);
+    if (j.state === 'DISABLED') assert.match(j.detail, /^disabled by configuration/);
+  }
+  // 31h gap after a healthy run => not running (the post-trial-expiry state: guard skipped every slot, green runs).
+  const gap = judgeProtocolWatch('true', [pw('s1', 'SUCCEEDED', 3, 31)], NOW);
+  assert.equal(kindOf(gap), 'PROTOCOL_WATCH_NOT_RUNNING');
+  if (gap.state === 'BREACH') {
+    assert.match(gap.breach.detail, /^collector not running \(no run for 31h\)/);
+    assert.equal(gap.breach.since, new Date(NOW - 31 * H + 30 * H).toISOString(), 'onset = start + limit');
+  }
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s1', 'SUCCEEDED', 3, 29)], NOW)), 'HEALTHY', '29h is inside the limit');
+  // Recent SUCCEEDED with 0 observations is healthy: no upstream change is not a failure.
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s1', 'SUCCEEDED', 0, 2)], NOW)), 'HEALTHY');
+  // A RUNNING row is not a finished run: judged on the newest finished one.
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s2', 'RUNNING', 0, 1), pw('s1', 'SUCCEEDED', 0, 31)], NOW)), 'PROTOCOL_WATCH_NOT_RUNNING');
+  assert.equal(kindOf(judgeProtocolWatch('true', [], NOW)), 'PROTOCOL_WATCH_NOT_RUNNING', 'no finished run at all');
+  // Latched by a stop rule: FAILED / ABANDONED latest, two PARTIAL, surge. Text names the code.
+  for (const [runs, code] of [
+    [[pw('s1', 'SUCCEEDED', 2, 14), pw('s2', 'FAILED', 0, 2)], 'LAST_RUN_FAILED'],
+    [[pw('s1', 'SUCCEEDED', 2, 14), pw('s2', 'ABANDONED', 0, 2)], 'LAST_RUN_FAILED'],
+    [[pw('s1', 'PARTIAL', 2, 14), pw('s2', 'PARTIAL', 1, 2)], 'TWO_CONSECUTIVE_PARTIAL'],
+    [[pw('s1', 'SUCCEEDED', 51, 2)], 'OBSERVATION_SURGE'],
+  ] as const) {
+    const j = judgeProtocolWatch('true', runs, NOW);
+    assert.equal(kindOf(j), 'PROTOCOL_WATCH_LATCHED', code);
+    if (j.state === 'BREACH') assert.ok(j.breach.detail.startsWith(`collector latched by stop rule (${code})`), j.breach.detail);
+  }
+  // A latch is reported as a latch even once it is also old (the latch is the cause, not the gap).
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s2', 'FAILED', 0, 200)], NOW)), 'PROTOCOL_WATCH_LATCHED');
+  // One PARTIAL alone is not a latch; an ACKed FAILED run no longer latches (same rule as the guard).
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s1', 'SUCCEEDED', 2, 14), pw('s2', 'PARTIAL', 1, 2)], NOW)), 'HEALTHY');
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s1', 'SUCCEEDED', 2, 14), pw('s2', 'FAILED', 0, 2)], NOW, 's2')), 'HEALTHY', 'ACKed failure no longer latches; freshness still from the newest finished run');
+  assert.equal(kindOf(judgeProtocolWatch('true', [pw('s2', 'FAILED', 0, 40)], NOW, 's2')), 'PROTOCOL_WATCH_NOT_RUNNING', 'ACKed but nothing ran since => not running');
+  console.log('  [14] protocol watch: disabled => no alert; 31h gap => not running; 0-observation success healthy; FAILED/ABANDONED/2xPARTIAL/surge => latched');
+}
+
+console.log('Watchdog checks 6-9 + 14 contract: passed');

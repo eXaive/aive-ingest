@@ -13,6 +13,13 @@
  *   - the latest finished run wrote more than OBSERVATION_SURGE_LIMIT observations (review required).
  * PROTOCOL_WATCH_TRIAL_ACK may name the run_key of a reviewed run; that run and older ones are ignored by the stop
  * rules (the window check still applies).
+ *
+ * STANDING AUTHORIZATION (2026-12-03). PROTOCOL_WATCH_STANDING exactly 'true' replaces the trial window with a standing
+ * owner approval: the window check (missing / invalid / expired / longer than MAX_TRIAL_DAYS) is not applied, so the
+ * window may be absent or stale. Every latching stop rule above still applies unchanged, and the ACK keeps its meaning;
+ * standing never acknowledges anything by itself (a surge stays latched until a person sets PROTOCOL_WATCH_TRIAL_ACK).
+ * Decision code STANDING_AUTHORIZED. Standing absent or anything but 'true' => exactly the trial behaviour above.
+ * Collection stopped by a latch or by a missing authorization is alerted by workers/ingest-watchdog.ts (check 14).
  * Not decidable here (checked by the attended review instead): MCP-lane connection-limit failures in other
  * workflows, writes outside the evidence tables (prevented structurally by the store), and signal wording
  * (platform-side, fixed templates).
@@ -26,7 +33,13 @@ export interface TrialRun { runKey: string; status: TrialRunStatus; observations
 
 export type TrialDecisionCode =
   | 'OK' | 'NO_TRIAL_WINDOW' | 'INVALID_TRIAL_WINDOW' | 'TRIAL_WINDOW_TOO_LONG' | 'TRIAL_EXPIRED'
-  | 'LAST_RUN_FAILED' | 'TWO_CONSECUTIVE_PARTIAL' | 'OBSERVATION_SURGE';
+  | 'LAST_RUN_FAILED' | 'TWO_CONSECUTIVE_PARTIAL' | 'OBSERVATION_SURGE' | 'STANDING_AUTHORIZED';
+export type TrialStopCode = 'LAST_RUN_FAILED' | 'TWO_CONSECUTIVE_PARTIAL' | 'OBSERVATION_SURGE';
+
+/** PROTOCOL_WATCH_STANDING: only the exact string 'true' enables standing mode. */
+export function isStanding(raw: string | undefined | null): boolean {
+  return raw === 'true';
+}
 export interface TrialDecision { proceed: boolean; code: TrialDecisionCode; reason: string }
 
 /** Strict ISO-8601 UTC instant (e.g. 2026-11-21T00:00:00Z). Anything else is invalid, never guessed. */
@@ -44,15 +57,13 @@ export function parseTrialUntil(raw: string | undefined | null): Date | null | '
   return d;
 }
 
-export function decideTrial(input: { now: Date; untilRaw: string | undefined | null; ackRunKey?: string | null; runs: readonly TrialRun[] }): TrialDecision {
-  const until = parseTrialUntil(input.untilRaw);
-  if (until === 'MISSING') return { proceed: false, code: 'NO_TRIAL_WINDOW', reason: 'PROTOCOL_WATCH_TRIAL_UNTIL is not set; collection runs only inside an explicit trial window.' };
-  if (until === null) return { proceed: false, code: 'INVALID_TRIAL_WINDOW', reason: 'PROTOCOL_WATCH_TRIAL_UNTIL is not a strict ISO-8601 UTC instant (e.g. 2026-11-21T00:00:00Z).' };
-  if (input.now.getTime() >= until.getTime()) return { proceed: false, code: 'TRIAL_EXPIRED', reason: `Trial window ended at ${until.toISOString()}.` };
-  if (until.getTime() - input.now.getTime() > MAX_TRIAL_DAYS * DAY_MS) return { proceed: false, code: 'TRIAL_WINDOW_TOO_LONG', reason: `Trial window ends more than ${MAX_TRIAL_DAYS} days from now; refusing.` };
-
-  const finished = [...input.runs].filter((r) => r.status !== 'RUNNING').sort((a, b) => b.startedAt.localeCompare(a.startedAt));
-  const ackIdx = input.ackRunKey ? finished.findIndex((r) => r.runKey === input.ackRunKey) : -1;
+/**
+ * The latching stop rules alone (no window). Shared with workers/ingest-watchdog.ts so the watchdog calls a latch
+ * exactly as the guard does. null = no stop rule tripped.
+ */
+export function latchedStop(runs: readonly TrialRun[], ackRunKey?: string | null): (TrialDecision & { proceed: false; code: TrialStopCode }) | null {
+  const finished = [...runs].filter((r) => r.status !== 'RUNNING').sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const ackIdx = ackRunKey ? finished.findIndex((r) => r.runKey === ackRunKey) : -1;
   const considered = ackIdx >= 0 ? finished.slice(0, ackIdx) : finished;
   const [latest, previous] = considered;
   if (latest && (latest.status === 'FAILED' || latest.status === 'ABANDONED')) {
@@ -64,5 +75,20 @@ export function decideTrial(input: { now: Date; untilRaw: string | undefined | n
   if (latest && latest.observationsWritten > OBSERVATION_SURGE_LIMIT) {
     return { proceed: false, code: 'OBSERVATION_SURGE', reason: `Run ${latest.runKey} wrote ${latest.observationsWritten} observations (> ${OBSERVATION_SURGE_LIMIT}); stopped until reviewed against upstream activity.` };
   }
-  return { proceed: true, code: 'OK', reason: `Inside the trial window (until ${until.toISOString()}); no stop rule tripped.` };
+  return null;
+}
+
+export function decideTrial(input: { now: Date; untilRaw: string | undefined | null; ackRunKey?: string | null; runs: readonly TrialRun[]; standing?: boolean }): TrialDecision {
+  if (input.standing === true) {
+    // Standing approval: no window check at all; the latching stop rules are the only gate.
+    return latchedStop(input.runs, input.ackRunKey)
+      ?? { proceed: true, code: 'STANDING_AUTHORIZED', reason: 'Standing authorization (PROTOCOL_WATCH_STANDING=true); no stop rule tripped.' };
+  }
+  const until = parseTrialUntil(input.untilRaw);
+  if (until === 'MISSING') return { proceed: false, code: 'NO_TRIAL_WINDOW', reason: 'PROTOCOL_WATCH_TRIAL_UNTIL is not set; collection runs only inside an explicit trial window.' };
+  if (until === null) return { proceed: false, code: 'INVALID_TRIAL_WINDOW', reason: 'PROTOCOL_WATCH_TRIAL_UNTIL is not a strict ISO-8601 UTC instant (e.g. 2026-11-21T00:00:00Z).' };
+  if (input.now.getTime() >= until.getTime()) return { proceed: false, code: 'TRIAL_EXPIRED', reason: `Trial window ended at ${until.toISOString()}.` };
+  if (until.getTime() - input.now.getTime() > MAX_TRIAL_DAYS * DAY_MS) return { proceed: false, code: 'TRIAL_WINDOW_TOO_LONG', reason: `Trial window ends more than ${MAX_TRIAL_DAYS} days from now; refusing.` };
+
+  return latchedStop(input.runs, input.ackRunKey) ?? { proceed: true, code: 'OK', reason: `Inside the trial window (until ${until.toISOString()}); no stop rule tripped.` };
 }

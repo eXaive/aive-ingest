@@ -15,6 +15,12 @@
 #   cost nothing. The worker also refuses write mode without the same flag and
 #   preflights the evidence tables.
 #
+# ▶ AUTHORIZATION. Even when enabled, the Trial guard step collects only inside
+#   a trial window (PROTOCOL_WATCH_TRIAL_UNTIL, at most 15 days ahead) OR under
+#   a standing authorization (PROTOCOL_WATCH_STANDING exactly 'true', no window
+#   needed). Both modes keep the latching stop rules (FAILED/ABANDONED, two
+#   PARTIAL, >50 observations) until a reviewed PROTOCOL_WATCH_TRIAL_ACK.
+#
 # Own concurrency group, pool 1 (amendment 1): never in the shared aive-ingest-db lane.
 #
 # CRON 01:15Z and 13:15Z: 12-hour slots, clear of the 03:00Z–07:00Z ingest
@@ -72,9 +78,14 @@ jobs:
       # trial window (vars.PROTOCOL_WATCH_TRIAL_UNTIL, ISO-8601 UTC, at most 15 days ahead) and the latching stop rules
       # in lib/protocolWatch/trialGuard.ts against the run receipts. Fail-closed: no window => no collection. It reads
       # only protocol_watch_runs, closes its single connection before the worker opens one (peak stays 1).
+      # STANDING (2026-12-03): vars.PROTOCOL_WATCH_STANDING exactly 'true' replaces the window with a standing owner
+      # approval (TRIAL_UNTIL may be absent or expired); every latching stop rule and the TRIAL_ACK still apply
+      # unchanged (decision STANDING_AUTHORIZED). A skip stays a green run, written to the step summary; collection
+      # that stays stopped is alerted by the Ingest Watchdog (check 14).
       - name: Trial guard
         id: guard
         env:
+          PROTOCOL_WATCH_STANDING: ${{ vars.PROTOCOL_WATCH_STANDING }}
           PROTOCOL_WATCH_TRIAL_UNTIL: ${{ vars.PROTOCOL_WATCH_TRIAL_UNTIL }}
           PROTOCOL_WATCH_TRIAL_ACK: ${{ vars.PROTOCOL_WATCH_TRIAL_ACK }}
           AIVE_INGEST_DATABASE_URL: ${{ secrets.AIVE_INGEST_DATABASE_URL }}

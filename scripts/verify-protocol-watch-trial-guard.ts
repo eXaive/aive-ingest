@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decideTrial, OBSERVATION_SURGE_LIMIT, type TrialRun } from '../lib/protocolWatch/trialGuard';
+import { decideTrial, isStanding, latchedStop, OBSERVATION_SURGE_LIMIT, type TrialRun } from '../lib/protocolWatch/trialGuard';
 
 let n = 0;
 const ok = (msg: string) => { n++; console.log(`  ✓ ${msg}`); };
@@ -64,14 +64,53 @@ assert.equal(decideTrial({ now, untilRaw: '2026-11-01T00:00:00Z', ackRunKey: 'sc
 assert.equal(decideTrial({ now, untilRaw: until, ackRunKey: 'unknown-key', runs: [approvalC, failed] }).code, 'LAST_RUN_FAILED', 'unknown ack changes nothing');
 ok('ack: names a reviewed run; never overrides the window; unknown ack ignored');
 
+// 4b. Standing authorization (2026-12-03): no window needed; every stop rule and the ack unchanged.
+assert.equal(isStanding('true'), true);
+for (const notStanding of [undefined, null, '', 'false', 'TRUE', 'True', ' true', 'true ', '1', 'yes']) assert.equal(isStanding(notStanding), false, String(notStanding));
+const late = new Date('2026-12-03T13:15:00Z');
+for (const untilRaw of [undefined, '', '2026-11-21T02:25:00Z', 'garbage', '2027-12-01T00:00:00Z']) {
+  const d = decideTrial({ now: late, untilRaw, standing: true, runs: [approvalC] });
+  assert.equal(d.proceed, true, `standing + window ${String(untilRaw)}`); assert.equal(d.code, 'STANDING_AUTHORIZED');
+}
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, runs: [] }).code, 'STANDING_AUTHORIZED', 'standing + no receipts');
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, runs: [approvalC, failed] }).code, 'LAST_RUN_FAILED');
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, runs: [approvalC, run('a1', 'ABANDONED', 0, '2026-11-07T01:16:00Z')] }).code, 'LAST_RUN_FAILED');
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, runs: [run('p1', 'PARTIAL', 2, '2026-11-07T01:16:00Z'), run('p2', 'PARTIAL', 1, '2026-11-07T13:16:00Z')] }).code, 'TWO_CONSECUTIVE_PARTIAL');
+// Surge latches and stays latched under standing: later slots see the same receipts and skip again; only an ACK clears it.
+const surge = run('schedule:2026-12-03t01', 'SUCCEEDED', OBSERVATION_SURGE_LIMIT + 30, '2026-12-03T01:16:00Z');
+for (const at of ['2026-12-03T13:15:00Z', '2026-12-04T01:15:00Z', '2027-01-30T13:15:00Z']) {
+  const d = decideTrial({ now: new Date(at), untilRaw: undefined, standing: true, runs: [approvalC, surge] });
+  assert.equal(d.proceed, false, at); assert.equal(d.code, 'OBSERVATION_SURGE');
+}
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, ackRunKey: 'unknown-key', runs: [approvalC, surge] }).code, 'OBSERVATION_SURGE', 'unknown ack changes nothing');
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, ackRunKey: surge.runKey, runs: [approvalC, surge] }).code, 'STANDING_AUTHORIZED', 'ACK of the reviewed surge run resumes');
+assert.equal(decideTrial({ now: late, untilRaw: undefined, standing: true, ackRunKey: failed.runKey, runs: [approvalC, failed] }).proceed, true, 'ACK of a reviewed failure resumes');
+// standing false / absent is the trial behaviour exactly (sections 1-4 above all run with standing absent).
+for (const standing of [false, undefined]) {
+  assert.equal(decideTrial({ now: late, untilRaw: until, standing, runs: [approvalC] }).code, 'TRIAL_EXPIRED');
+  assert.equal(decideTrial({ now: late, untilRaw: undefined, standing, runs: [approvalC] }).code, 'NO_TRIAL_WINDOW');
+  assert.deepEqual(decideTrial({ now, untilRaw: until, standing, runs: [approvalC, surge] }), decideTrial({ now, untilRaw: until, runs: [approvalC, surge] }));
+  assert.equal(decideTrial({ now, untilRaw: until, standing, runs: [approvalC] }).code, 'OK');
+}
+// latchedStop is the same rule set the watchdog uses.
+assert.equal(latchedStop([approvalC]), null);
+assert.equal(latchedStop([approvalC, surge])?.code, 'OBSERVATION_SURGE');
+assert.equal(latchedStop([approvalC, surge], surge.runKey), null);
+ok('standing: no/expired/invalid window proceeds (STANDING_AUTHORIZED); FAILED/ABANDONED/2xPARTIAL/surge skip; surge stays latched until ACK; standing absent unchanged');
+
 // 5. Guard script: fail-closed without a window and never touches the database for window decisions.
 const dir = mkdtempSync(join(tmpdir(), 'pw-guard-'));
-for (const [label, untilRaw] of [['no window', ''], ['expired', '2020-01-01T00:00:00Z']] as const) {
+// Standing values other than exactly 'true' never bypass the window (still no database connection).
+for (const [label, untilRaw, standingRaw, code] of [['no window', '', '', 'NO_TRIAL_WINDOW'], ['expired', '2020-01-01T00:00:00Z', '', 'TRIAL_EXPIRED'],
+  ['standing TRUE', '', 'TRUE', 'NO_TRIAL_WINDOW'], ['standing false', '2020-01-01T00:00:00Z', 'false', 'TRIAL_EXPIRED']] as const) {
   const out = join(dir, `out-${label.replace(/\W/g, '')}`);
-  const env = { ...process.env, GITHUB_OUTPUT: out, PROTOCOL_WATCH_TRIAL_UNTIL: untilRaw, AIVE_INGEST_DATABASE_URL: '' };
+  const summary = join(dir, `sum-${label.replace(/\W/g, '')}`);
+  const env = { ...process.env, GITHUB_OUTPUT: out, GITHUB_STEP_SUMMARY: summary, PROTOCOL_WATCH_TRIAL_UNTIL: untilRaw, PROTOCOL_WATCH_STANDING: standingRaw, AIVE_INGEST_DATABASE_URL: '' };
   const r = spawnSync(process.execPath, [join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs'), join(root, 'scripts', 'protocol-watch-trial-guard.ts')], { env, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.match(readFileSync(out, 'utf8'), /^proceed=false$/m);
+  assert.match(readFileSync(out, 'utf8'), new RegExp(`^code=${code}$`, 'm'), label);
+  assert.match(readFileSync(summary, 'utf8'), new RegExp(`decision: \\*\\*skip\\*\\* \\(${code}\\)`), `${label}: a skip is visible in the step summary`);
 }
 const src = readFileSync(join(root, 'scripts', 'protocol-watch-trial-guard.ts'), 'utf8');
 assert.ok(src.indexOf("await import('../lib/ingest/db')") > src.indexOf('if (!windowOnly.proceed)'), 'db imported only after the window check');
@@ -87,6 +126,12 @@ assert.match(wf, /- name: Protocol watch\n {8}if: steps\.guard\.outputs\.proceed
 assert.match(wf, /if: \$\{\{ vars\.PROTOCOL_WATCH_ENABLED == 'true' \}\}/, 'job gate unchanged');
 assert.equal((wf.match(/cron:/g) ?? []).length, 1); assert.match(wf, /cron: '15 1,13 \* \* \*'/, 'schedule unchanged');
 assert.deepEqual([...new Set([...wf.matchAll(/secrets\.([A-Z_]+)/g)].map((m) => m[1]))].sort(), ['AIVE_INGEST_DATABASE_URL', 'GITHUB_TOKEN'], 'no new secret');
-ok('workflow: guard before worker, worker conditional on proceed, job gate/schedule/secrets unchanged');
+const guardStep = wf.slice(guardAt, workerAt);
+assert.match(guardStep, /\n {10}PROTOCOL_WATCH_STANDING: \$\{\{ vars\.PROTOCOL_WATCH_STANDING \}\}\n/, 'standing variable reaches the guard');
+assert.doesNotMatch(wf.slice(workerAt), /PROTOCOL_WATCH_STANDING/, 'the worker step is unchanged (standing is the guard\'s input only)');
+ok('workflow: guard before worker, worker conditional on proceed, job gate/schedule/secrets unchanged, standing wired to the guard');
+const wd = readFileSync(join(root, '.github', 'workflows', 'ingest-watchdog.yml'), 'utf8').replace(/\r/g, '');
+assert.match(wd, /\n {10}PROTOCOL_WATCH_ENABLED: \$\{\{ vars\.PROTOCOL_WATCH_ENABLED \}\}\n/, 'watchdog check 14 sees the enable flag');
+ok('ingest watchdog workflow passes PROTOCOL_WATCH_ENABLED to check 14');
 
 console.log(`protocol watch trial guard: ${n} checks passed`);

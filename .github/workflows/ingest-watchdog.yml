@@ -97,4 +97,8 @@ jobs:
           # Empty (default) = change-ledger check reports only. Owner sets the repo variable to 'enforce'
           # when the change detector is enabled (see workers/ingest-watchdog.ts header).
           WATCHDOG_CHANGE_LEDGER: ${{ vars.WATCHDOG_CHANGE_LEDGER }}
+          # Check 14 (Protocol Watch): judged only when the collector is enabled; the ACK is read so a reviewed
+          # latch is not re-alerted (same rule as the Protocol Watch trial guard). Reads protocol_watch_runs (SELECT).
+          PROTOCOL_WATCH_ENABLED: ${{ vars.PROTOCOL_WATCH_ENABLED }}
+          PROTOCOL_WATCH_TRIAL_ACK: ${{ vars.PROTOCOL_WATCH_TRIAL_ACK }}
         run: npx tsx workers/ingest-watchdog.ts
