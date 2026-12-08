@@ -110,8 +110,97 @@ export async function collectIetfDraft(source: CatalogueSource, http: WatchHttp,
   return { outcome: 'SUCCESS', state, stateHash: hashState(state), observations, httpStatus: res.status };
 }
 
+interface GhContents { sha?: string; size?: number; encoding?: string; content?: string; path?: string }
+
+/** Keep the snapshot state inside the evidence table's ceiling (pg_column_size(state) <= 65536). */
+export const MAX_STATE_BYTES = 60_000;
+const MAX_FILE_SERVICES = 300;
+const MAX_FILE_ENDPOINTS = 40;
+
+/**
+ * GITHUB_FILE (Phase 6C): read ONE named file in an allowlisted repository whose licence covers it, through the same
+ * GitHub REST API and token as the repository collector. Target is `owner/repo:path`.
+ *
+ * The state is the file's blob sha plus a NORMALISED projection of its advertised terms (service identity, categories,
+ * and each endpoint's payment method, currency and amount VERBATIM). The file carries no volatile counter, so
+ * write-on-change gives a clean price and listing history: a snapshot row appears only when a supplier actually
+ * changes something. No observation is emitted: protocol_evidence_observations.kind is a closed CHECK list of six
+ * repository/draft kinds and a new kind would need a migration. The snapshot IS the history.
+ *
+ * Nothing is interpreted here: an amount stays the source's own string and an asset identifier stays its own
+ * identifier. Turning those into money is the platform's job, and only where the asset is established.
+ */
+export async function collectGithubFile(source: CatalogueSource, http: WatchHttp, previous: Record<string, unknown> | null): Promise<CollectResult> {
+  void previous;
+  const sep = source.target.indexOf(':');
+  const repo = sep > 0 ? source.target.slice(0, sep) : '';
+  const path = sep > 0 ? source.target.slice(sep + 1) : '';
+  if (!repo || !path) return { outcome: 'UNAVAILABLE', httpStatus: 0, errorCode: 'BAD_TARGET' };
+  const res = await http.getJson<GhContents>(`https://api.github.com/repos/${repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`, githubHeaders());
+  if (!res.body) return { outcome: 'UNAVAILABLE', httpStatus: res.status, errorCode: `HTTP_${res.status}` };
+  const b = res.body;
+  if (typeof b.content !== 'string' || b.encoding !== 'base64' || typeof b.sha !== 'string') return { outcome: 'UNAVAILABLE', httpStatus: res.status, errorCode: 'UNEXPECTED_DOCUMENT' };
+  let parsed: unknown;
+  try { parsed = JSON.parse(Buffer.from(b.content, 'base64').toString('utf8')); } catch { return { outcome: 'UNAVAILABLE', httpStatus: res.status, errorCode: 'BAD_JSON' }; }
+  const state = projectServiceRegistry(parsed, { repo, path, blobSha: b.sha });
+  if (!state) return { outcome: 'UNAVAILABLE', httpStatus: res.status, errorCode: 'UNEXPECTED_DOCUMENT' };
+  return { outcome: 'SUCCESS', state, stateHash: hashState(state), observations: [], httpStatus: res.status };
+}
+
+/**
+ * The MPP service registry shape: { services: [{ id, domain, manifest: { name, categories, endpoints[] } }] }.
+ * Returns null when the document is not that shape, so an unexpected file is UNAVAILABLE rather than half-read.
+ * The projection is trimmed deterministically (priced endpoints first) until it fits MAX_STATE_BYTES, and says so.
+ */
+export function projectServiceRegistry(parsed: unknown, file: { repo: string; path: string; blobSha: string }): Record<string, unknown> | null {
+  const raw = (parsed as { services?: unknown })?.services;
+  if (!Array.isArray(raw)) return null;
+  const services = raw.slice(0, MAX_FILE_SERVICES).map((s) => {
+    const svc = s as { id?: unknown; domain?: unknown; manifest?: { name?: unknown; categories?: unknown; endpoints?: unknown } };
+    const eps = (Array.isArray(svc.manifest?.endpoints) ? svc.manifest!.endpoints : []) as { method?: unknown; path?: unknown; description?: unknown; payment?: Record<string, unknown> }[];
+    const projected = eps.map((e) => ({
+      method: clip(e.method, 10), path: clip(e.path, 200), description: clip(e.description, 160),
+      payment: e.payment
+        ? {
+            intent: clip(e.payment.intent, 20), method: clip(e.payment.method, 30),
+            amount: typeof e.payment.amount === 'string' || typeof e.payment.amount === 'number' ? String(e.payment.amount).slice(0, 40) : null,
+            currency: clip(e.payment.currency, 100),
+          }
+        : null,
+    }));
+    // Priced endpoints first, so a trim never drops a price in favour of a free route.
+    projected.sort((a, b) => Number(!!b.payment?.amount) - Number(!!a.payment?.amount) || String(a.path).localeCompare(String(b.path)));
+    return {
+      id: clip(svc.id, 80), domain: clip(svc.domain, 200), name: clip(svc.manifest?.name, 160),
+      categories: (Array.isArray(svc.manifest?.categories) ? svc.manifest!.categories : []).filter((c): c is string => typeof c === 'string').slice(0, 10),
+      endpoints: projected.slice(0, MAX_FILE_ENDPOINTS),
+    };
+  }).filter((s) => s.id && s.domain && s.name);
+
+  const build = (list: typeof services, cut: boolean) => ({ kind: 'service_registry_file', repo: file.repo, path: file.path, blobSha: file.blobSha, serviceCount: raw.length, services: list, truncated: cut });
+  let trimmed = services;
+  let truncated = raw.length > MAX_FILE_SERVICES;
+  while (trimmed.length > 1 && Buffer.byteLength(stableStringify(build(trimmed, true)), 'utf8') > MAX_STATE_BYTES) {
+    trimmed = trimmed.slice(0, Math.max(1, Math.floor(trimmed.length * 0.8)));
+    truncated = true;
+  }
+  return build(trimmed, truncated);
+}
+
+/**
+ * The evidence subject a source writes to. Existing methods keep the source id as the subject id and the default
+ * 'watch_source' kind, so nothing about them changes. A GITHUB_FILE registry read is a 'registry_listing' subject,
+ * which is what the platform's collected-listing reader selects — and the subject_id CHECK requires a `scheme:rest`
+ * id whose scheme has no hyphen, which a `github-file:` source id does not satisfy.
+ */
+export function subjectFor(source: CatalogueSource): { subjectId: string; subjectKind: string } {
+  if (source.method === 'GITHUB_FILE') return { subjectId: `${source.protocolId}:registry`, subjectKind: 'registry_listing' };
+  return { subjectId: source.sourceId, subjectKind: 'watch_source' };
+}
+
 export function collectorFor(source: CatalogueSource) {
   if (source.method === 'GITHUB_REPOSITORY') return collectGithub;
+  if (source.method === 'GITHUB_FILE') return collectGithubFile;
   if (source.method === 'IETF_DRAFT') return collectIetfDraft;
   return null;
 }

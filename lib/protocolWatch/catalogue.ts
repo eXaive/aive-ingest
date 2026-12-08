@@ -13,18 +13,23 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export type WatchMethod = 'GITHUB_REPOSITORY' | 'IETF_DRAFT' | 'REGISTRY_API' | 'DOCUMENT';
+export type WatchMethod = 'GITHUB_REPOSITORY' | 'GITHUB_FILE' | 'IETF_DRAFT' | 'REGISTRY_API' | 'DOCUMENT';
 export type AutomationGate = 'ALLOWED' | 'BLOCKED_TERMS_NOT_REVIEWED' | 'BLOCKED_CREDENTIALS_REQUIRED' | 'COVERED_BY_EXISTING_COLLECTOR' | 'BLOCKED_PHASE3';
 export interface CatalogueSource { sourceId: string; protocolId: string; method: WatchMethod; target: string; gate: AutomationGate; freshnessHours: number }
 export interface WatchCatalogue { schema: 'aive.protocol-watch-sources.v1'; reviewedOn: string; version: string; sources: CatalogueSource[] }
 
 export const CATALOGUE_PATH = join(__dirname, '..', '..', 'config', 'protocol-watch-sources.v1.json');
-/** The only methods Phase 2 may automate. REGISTRY_API and DOCUMENT are catalogued but never automated here. */
-export const AUTOMATABLE_METHODS: ReadonlySet<WatchMethod> = new Set(['GITHUB_REPOSITORY', 'IETF_DRAFT']);
-const METHODS = new Set<WatchMethod>(['GITHUB_REPOSITORY', 'IETF_DRAFT', 'REGISTRY_API', 'DOCUMENT']);
+/**
+ * The only methods that may be automated: GitHub repositories, ONE licensed file in such a repository (GITHUB_FILE,
+ * Phase 6C) and IETF drafts. REGISTRY_API and DOCUMENT are catalogued but never automated here.
+ */
+export const AUTOMATABLE_METHODS: ReadonlySet<WatchMethod> = new Set(['GITHUB_REPOSITORY', 'GITHUB_FILE', 'IETF_DRAFT']);
+const METHODS = new Set<WatchMethod>(['GITHUB_REPOSITORY', 'GITHUB_FILE', 'IETF_DRAFT', 'REGISTRY_API', 'DOCUMENT']);
 const GATES = new Set<AutomationGate>(['ALLOWED', 'BLOCKED_TERMS_NOT_REVIEWED', 'BLOCKED_CREDENTIALS_REQUIRED', 'COVERED_BY_EXISTING_COLLECTOR', 'BLOCKED_PHASE3']);
 const GH_REPO = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 const IETF_DRAFT = /^draft-[a-z0-9-]{3,120}$/;
+/** owner/repo:path — one named file in an allowlisted repository (GITHUB_FILE, Phase 6C). */
+const GH_FILE = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}:[A-Za-z0-9._/-]{1,200}$/;
 
 export function catalogueVersionOf(body: Pick<WatchCatalogue, 'schema' | 'reviewedOn' | 'sources'>): string {
   return createHash('sha256').update(JSON.stringify({ schema: body.schema, reviewedOn: body.reviewedOn, sources: body.sources })).digest('hex');
@@ -45,6 +50,7 @@ export function parseCatalogue(raw: unknown): WatchCatalogue {
     if (s.gate === 'ALLOWED') {
       if (!AUTOMATABLE_METHODS.has(s.method)) throw new Error(`protocol-watch catalogue: ${s.sourceId} is ALLOWED but ${s.method} cannot be automated in Phase 2`);
       if (s.method === 'GITHUB_REPOSITORY' && (!GH_REPO.test(s.target) || s.sourceId !== `github:${s.target.toLowerCase()}`)) throw new Error(`protocol-watch catalogue: ${s.sourceId} target`);
+      if (s.method === 'GITHUB_FILE' && (!GH_FILE.test(s.target) || s.sourceId !== `github-file:${s.target.toLowerCase().split(':')[0]}:${s.target.slice(s.target.indexOf(':') + 1)}`)) throw new Error(`protocol-watch catalogue: ${s.sourceId} target`);
       if (s.method === 'IETF_DRAFT' && (!IETF_DRAFT.test(s.target) || s.sourceId !== `ietf:${s.target}`)) throw new Error(`protocol-watch catalogue: ${s.sourceId} target`);
     }
   }

@@ -12,6 +12,7 @@
  */
 import type { PoolClient } from 'pg';
 import type { CatalogueSource } from './catalogue';
+import { subjectFor } from './collectors';
 import type { CollectResult, Observation } from './collectors';
 
 export type RunStatus = 'RUNNING' | 'SUCCEEDED' | 'PARTIAL' | 'FAILED' | 'ABANDONED';
@@ -59,8 +60,9 @@ export class MemoryWatchStore implements WatchStore {
     return { runId: run.runId, checkpoint: new Set(), resumed: false, alreadyFinished: false };
   }
   private subject(source: CatalogueSource): MemSubject {
-    let s = this.subjects.get(source.sourceId);
-    if (!s) { s = { subjectId: source.sourceId, protocolId: source.protocolId, lastAttemptAt: null, lastSuccessAt: null, lastOutcome: null, consecutiveFailures: 0, lastHttpStatus: null, lastErrorCode: null, stateHash: null }; this.subjects.set(source.sourceId, s); }
+    const { subjectId } = subjectFor(source);
+    let s = this.subjects.get(subjectId);
+    if (!s) { s = { subjectId, protocolId: source.protocolId, lastAttemptAt: null, lastSuccessAt: null, lastOutcome: null, consecutiveFailures: 0, lastHttpStatus: null, lastErrorCode: null, stateHash: null }; this.subjects.set(subjectId, s); }
     return s;
   }
   private run(runId: string): MemRun { const r = this.runs.find((x) => x.runId === runId); if (!r) throw new Error('unknown run'); return r; }
@@ -139,8 +141,9 @@ export class PgWatchStore implements WatchStore {
   }
 
   private async ensureSubject(c: PoolClient, source: CatalogueSource): Promise<string | null> {
-    await c.query(`INSERT INTO public.protocol_evidence_subjects (subject_id, protocol_id, method) VALUES ($1, $2, $3) ON CONFLICT (subject_id) DO NOTHING`, [source.sourceId, source.protocolId, source.method]);
-    const { rows } = await c.query(`SELECT state_hash FROM public.protocol_evidence_subjects WHERE subject_id = $1 FOR UPDATE`, [source.sourceId]);
+    const { subjectId, subjectKind } = subjectFor(source);
+    await c.query(`INSERT INTO public.protocol_evidence_subjects (subject_id, subject_kind, protocol_id, method) VALUES ($1, $2, $3, $4) ON CONFLICT (subject_id) DO NOTHING`, [subjectId, subjectKind, source.protocolId, source.method]);
+    const { rows } = await c.query(`SELECT state_hash FROM public.protocol_evidence_subjects WHERE subject_id = $1 FOR UPDATE`, [subjectId]);
     return (rows[0]?.state_hash as string | null) ?? null;
   }
 
@@ -152,23 +155,24 @@ export class PgWatchStore implements WatchStore {
 
   async recordSuccess({ runId, source, result }: { runId: string; source: CatalogueSource; result: SuccessResult }) {
     return this.tx(async (c) => {
+      const { subjectId } = subjectFor(source);
       const current = await this.ensureSubject(c, source);
       let snapshotWritten = false;
       if (current !== result.stateHash) {
         const ins = await c.query(`INSERT INTO public.protocol_evidence_snapshots (subject_id, run_id, state_hash, previous_hash, state) VALUES ($1, $2, $3, $4, $5::jsonb)
-                                   ON CONFLICT (subject_id, run_id) DO NOTHING`, [source.sourceId, runId, result.stateHash, current, JSON.stringify(result.state)]);
+                                   ON CONFLICT (subject_id, run_id) DO NOTHING`, [subjectId, runId, result.stateHash, current, JSON.stringify(result.state)]);
         snapshotWritten = (ins.rowCount ?? 0) > 0;
       }
       let observationsWritten = 0;
       for (const o of result.observations) {
         const ins = await c.query(`INSERT INTO public.protocol_evidence_observations (observation_id, subject_id, protocol_id, run_id, kind, title, url, source_published_at, detail)
                                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb) ON CONFLICT (observation_id) DO NOTHING`,
-          [o.observationId, source.sourceId, source.protocolId, runId, o.kind, o.title, o.url, o.sourcePublishedAt, JSON.stringify(o.detail)]);
+          [o.observationId, subjectId, source.protocolId, runId, o.kind, o.title, o.url, o.sourcePublishedAt, JSON.stringify(o.detail)]);
         observationsWritten += ins.rowCount ?? 0;
       }
       await c.query(`UPDATE public.protocol_evidence_subjects SET last_attempt_at = now(), last_success_at = now(), last_outcome = 'SUCCESS', consecutive_failures = 0,
-                     last_http_status = $2, last_error_code = NULL, last_run_id = $3, updated_at = now() WHERE subject_id = $1`, [source.sourceId, result.httpStatus, runId]);
-      const upd = await c.query(this.checkpointSql, [runId, source.sourceId, 1, 0, snapshotWritten ? 1 : 0, observationsWritten]);
+                     last_http_status = $2, last_error_code = NULL, last_run_id = $3, updated_at = now() WHERE subject_id = $1`, [subjectId, result.httpStatus, runId]);
+      const upd = await c.query(this.checkpointSql, [runId, subjectId, 1, 0, snapshotWritten ? 1 : 0, observationsWritten]);
       if ((upd.rowCount ?? 0) !== 1) throw new Error('protocol-watch: run is no longer RUNNING (abandoned or finished elsewhere)');
       return { snapshotWritten, observationsWritten };
     });
@@ -176,11 +180,12 @@ export class PgWatchStore implements WatchStore {
 
   async recordFailure({ runId, source, outcome, httpStatus, errorCode }: { runId: string; source: CatalogueSource; outcome: 'FAILED' | 'UNAVAILABLE'; httpStatus: number | null; errorCode: string }) {
     await this.tx(async (c) => {
+      const { subjectId } = subjectFor(source);
       await this.ensureSubject(c, source);
       await c.query(`UPDATE public.protocol_evidence_subjects SET last_attempt_at = now(), last_outcome = $2, consecutive_failures = consecutive_failures + 1,
                      last_http_status = $3, last_error_code = $4, last_run_id = $5, updated_at = now() WHERE subject_id = $1`,
-        [source.sourceId, outcome, httpStatus, errorCode.replace(/[^A-Z0-9_]/g, '_').slice(0, 80), runId]);
-      const upd = await c.query(this.checkpointSql, [runId, source.sourceId, 0, 1, 0, 0]);
+        [subjectId, outcome, httpStatus, errorCode.replace(/[^A-Z0-9_]/g, '_').slice(0, 80), runId]);
+      const upd = await c.query(this.checkpointSql, [runId, subjectId, 0, 1, 0, 0]);
       if ((upd.rowCount ?? 0) !== 1) throw new Error('protocol-watch: run is no longer RUNNING (abandoned or finished elsewhere)');
     });
   }

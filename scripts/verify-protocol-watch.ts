@@ -11,6 +11,7 @@ import { automatedSources, catalogueVersionOf, loadCatalogue, parseCatalogue, ty
 import { WatchHttp, WatchHttpError, GITHUB_RATE_FLOOR, RETRY_AFTER_CAP_MS } from '../lib/protocolWatch/http';
 import { manualRunKey, runWatch, scheduleSlotKey } from '../lib/protocolWatch/engine';
 import { MemoryWatchStore } from '../lib/protocolWatch/store';
+import { MAX_STATE_BYTES, projectServiceRegistry, stableStringify, subjectFor } from '../lib/protocolWatch/collectors';
 import { setSsrfTestPolicy } from '../lib/net/ssrfGuard';
 
 const root = join(__dirname, '..');
@@ -73,7 +74,13 @@ async function main() {
   const committed = loadCatalogue();
   assert.equal(committed.version, catalogueVersionOf(committed));
   const auto = automatedSources(committed);
-  assert.ok(auto.length >= 20 && auto.every((s) => s.method === 'GITHUB_REPOSITORY' || s.method === 'IETF_DRAFT'));
+  // Phase 6C adds GITHUB_FILE (one licensed file in an allowlisted repository, same API and token).
+  assert.ok(auto.length >= 20 && auto.every((s) => s.method === 'GITHUB_REPOSITORY' || s.method === 'IETF_DRAFT' || s.method === 'GITHUB_FILE'));
+  for (const s of auto.filter((x) => x.method === 'GITHUB_FILE')) {
+    assert.match(s.target, /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+:[A-Za-z0-9._/-]+$/, `${s.sourceId}: owner/repo:path`);
+    assert.equal(subjectFor(s).subjectKind, 'registry_listing', `${s.sourceId}: writes a registry_listing subject`);
+    assert.match(subjectFor(s).subjectId, /^[a-z0-9]+:[A-Za-z0-9._/:-]+$/, `${s.sourceId}: subject id matches the evidence table CHECK`);
+  }
   assert.ok(committed.sources.some((s) => s.gate !== 'ALLOWED'), 'blocked sources are catalogued, not dropped');
   assert.ok(auto.some((s) => s.target === 'x402-foundation/x402') && !committed.sources.some((s) => s.target === 'coinbase/x402'), 'official x402 repo');
   ok(`committed catalogue hashes to its version; ${auto.length} automated of ${committed.sources.length}; blocked never automated`);
@@ -111,7 +118,7 @@ async function main() {
   // 5. Same slot again: idempotent no-op.
   const f2 = fakeFetch(route);
   const r2 = await runWatch({ catalogue: cat, store, http: http(f2.impl), runKey: 'schedule:2026-11-06t00', trigger: 'schedule' });
-  assert.equal(r2.status, 'NOOP_ALREADY_FINISHED'); assert.equal(f2.calls.length, 0);
+  assert.equal(r2.status, "NOOP_ALREADY_FINISHED"); assert.equal(f2.calls.length, 0);
   ok('re-running a finished slot makes zero requests and writes nothing');
 
   // 6. Next slot, nothing changed (stars are volatile and excluded): write-on-change.
@@ -266,6 +273,51 @@ async function main() {
   assert.match(src, /if \(mode === 'write'\) \{[\s\S]*await import\('\.\.\/lib\/ingest\/db'\)/);
   assert.doesNotMatch(src, /^import .*lib\/ingest\/db/m);
   ok('database module is imported only in write mode');
+
+  // 20. GITHUB_FILE (Phase 6C): one licensed registry file, write-on-change, no observation, bounded state.
+  const fileCat = (() => {
+    const sources = [{ sourceId: 'github-file:tempoxyz/mpp:schemas/mpp-proxy.json', protocolId: 'mpp', method: 'GITHUB_FILE', target: 'tempoxyz/mpp:schemas/mpp-proxy.json', gate: 'ALLOWED', freshnessHours: 168 }] as WatchCatalogue['sources'];
+    const body = { schema: 'aive.protocol-watch-sources.v1' as const, reviewedOn: '2026-11-06', sources };
+    return parseCatalogue({ ...body, version: catalogueVersionOf(body) });
+  })();
+  const registry = (amount: string) => ({ services: [{ id: 'svc', domain: 'svc.example.test', manifest: { name: 'Svc', categories: ['data'], endpoints: [{ method: 'POST', path: '/x', description: 'd', payment: { intent: 'charge', method: 'tempo', amount, currency: '0xabc' } }, { method: 'GET', path: '/free' }] } }] });
+  const contents = (body: unknown, sha: string) => ({ body: { sha, size: 1, encoding: 'base64', content: Buffer.from(JSON.stringify(body)).toString('base64') } });
+  let fileWorld = { amount: '3000', sha: 'sha1' };
+  const fileRoute = (url: URL): Fx | undefined =>
+    url.hostname === 'api.github.com' && url.pathname === '/repos/tempoxyz/mpp/contents/schemas/mpp-proxy.json'
+      ? contents(registry(fileWorld.amount), fileWorld.sha) : undefined;
+  const fileStore = new MemoryWatchStore();
+  const ff = fakeFetch(fileRoute);
+  const fr1 = await runWatch({ catalogue: fileCat, store: fileStore, http: http(ff.impl), runKey: 'manual:file-1', trigger: 'manual' });
+  assert.equal(fr1.status, "SUCCEEDED");
+  assert.equal(fileStore.snapshots.length, 1, 'first read writes one snapshot');
+  assert.equal(fileStore.snapshots[0].subjectId, 'mpp:registry', 'a registry file writes its own subject, not the source id');
+  assert.equal(fileStore.observations.size, 0, 'no observation kind exists for a registry listing: the snapshot is the history');
+  const st = fileStore.snapshots[0].state as { services: { endpoints: { payment: { amount: string | null } | null }[] }[]; blobSha: string };
+  assert.equal(st.blobSha, 'sha1');
+  assert.equal(st.services[0].endpoints[0].payment?.amount, '3000', 'the amount is kept verbatim and is not converted');
+  assert.equal(st.services[0].endpoints[1].payment, null, 'a free endpoint carries no payment');
+  // Same slot again: nothing new. Then an unchanged file in a new slot: still nothing.
+  const fr2 = await runWatch({ catalogue: fileCat, store: fileStore, http: http(fakeFetch(fileRoute).impl), runKey: 'manual:file-1', trigger: 'manual' });
+  assert.equal(fr2.status, "NOOP_ALREADY_FINISHED");
+  await runWatch({ catalogue: fileCat, store: fileStore, http: http(fakeFetch(fileRoute).impl), runKey: 'manual:file-2', trigger: 'manual' });
+  assert.equal(fileStore.snapshots.length, 1, 'an unchanged file writes no snapshot');
+  // A price change writes exactly one more snapshot.
+  fileWorld = { amount: '4000', sha: 'sha2' };
+  await runWatch({ catalogue: fileCat, store: fileStore, http: http(fakeFetch(fileRoute).impl), runKey: 'manual:file-3', trigger: 'manual' });
+  assert.equal(fileStore.snapshots.length, 2, 'a changed price writes one snapshot');
+  assert.equal(ff.calls.length, 1, 'one request per run per file');
+  // An unexpected document is UNAVAILABLE, never half-read; and the state stays inside the evidence ceiling.
+  const bad = new MemoryWatchStore();
+  const rb = await runWatch({ catalogue: fileCat, store: bad, http: http(fakeFetch((u) => (u.hostname === 'api.github.com' ? contents({ nope: true }, 'sha3') : undefined)).impl), runKey: 'manual:file-bad', trigger: 'manual' });
+  assert.equal(rb.outcomes[0].detail, 'UNEXPECTED_DOCUMENT');
+  assert.equal(bad.snapshots.length, 0);
+  const huge = { services: Array.from({ length: 400 }, (_, i) => ({ id: `s${i}`, domain: `s${i}.example.test`, manifest: { name: `S${i}`, categories: ['data'], endpoints: Array.from({ length: 60 }, (_, j) => ({ method: 'POST', path: `/p${j}`, description: 'x'.repeat(200), payment: { intent: 'charge', method: 'tempo', amount: String(j), currency: '0xabc' } })) } })) };
+  const projected = projectServiceRegistry(huge, { repo: 'a/b', path: 'c.json', blobSha: 'd' })!;
+  assert.ok(Buffer.byteLength(stableStringify(projected), 'utf8') <= MAX_STATE_BYTES, 'the projection fits the evidence table ceiling');
+  assert.equal((projected as { truncated: boolean }).truncated, true, 'a trimmed projection says so');
+  assert.equal(projectServiceRegistry({ services: 'no' }, { repo: 'a/b', path: 'c', blobSha: 'd' }), null);
+  ok('GITHUB_FILE: licensed registry file read once per run, write-on-change, verbatim amounts, bounded state, no observations');
 
   console.log(`protocol watch contract: ${passed} checks passed`);
 }

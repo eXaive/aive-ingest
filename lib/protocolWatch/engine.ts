@@ -12,7 +12,7 @@
  * receipts, checkpointing and write-on-change history are reused unchanged.
  */
 import { automatedSources, type CatalogueSource, type WatchCatalogue } from './catalogue';
-import { collectorFor } from './collectors';
+import { collectorFor, subjectFor } from './collectors';
 import { WatchHttp, WatchHttpError } from './http';
 import type { RunStatus, WatchStore } from './store';
 
@@ -64,7 +64,7 @@ export async function runWatch(opts: {
     if (!collect) { skipped++; outcomes.push({ sourceId: source.sourceId, outcome: 'SKIPPED', detail: 'NO_COLLECTOR' }); return; }
     let result;
     try {
-      result = await collect(source, opts.http, await opts.store.previousState(source.sourceId));
+      result = await collect(source, opts.http, await opts.store.previousState(subjectFor(source).subjectId));
     } catch (err) {
       if (err instanceof WatchHttpError && (err.code === 'BUDGET_EXHAUSTED' || err.code === 'RATE_LIMIT_FLOOR')) {
         skipped++; outcomes.push({ sourceId: source.sourceId, outcome: 'SKIPPED', detail: err.code }); return;

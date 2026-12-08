@@ -3,6 +3,14 @@
   "reviewedOn": "2026-11-06",
   "sources": [
     {
+      "sourceId": "github-file:tempoxyz/mpp:schemas/mpp-proxy.json",
+      "protocolId": "mpp",
+      "method": "GITHUB_FILE",
+      "target": "tempoxyz/mpp:schemas/mpp-proxy.json",
+      "gate": "ALLOWED",
+      "freshnessHours": 168
+    },
+    {
       "sourceId": "github:a2aproject/a2a",
       "protocolId": "a2a",
       "method": "GITHUB_REPOSITORY",
@@ -267,5 +275,5 @@
       "freshnessHours": 48
     }
   ],
-  "version": "003de52913f158ba929ed341dd8f1e8102694c4495f1708baa5b3b5cda6be26e"
+  "version": "c0e86da8ab1ce731ba1f31eec30bbd0833a42cd9b52f3280a3871ceef8e29cf3"
 }
