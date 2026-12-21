@@ -80,8 +80,10 @@ jobs:
       # only protocol_watch_runs, closes its single connection before the worker opens one (peak stays 1).
       # STANDING (2026-12-03): vars.PROTOCOL_WATCH_STANDING exactly 'true' replaces the window with a standing owner
       # approval (TRIAL_UNTIL may be absent or expired); every latching stop rule and the TRIAL_ACK still apply
-      # unchanged (decision STANDING_AUTHORIZED). A skip stays a green run, written to the step summary; collection
-      # that stays stopped is alerted by the Ingest Watchdog (check 14).
+      # unchanged (decision STANDING_AUTHORIZED). An INTENDED stop (no window / expired) stays a green run, written to
+      # the step summary. Since 2026-12-21 a LATCHED stop (a stop rule awaiting review) or an invalid window makes this
+      # step exit 2: the same skip, but a red run with its own alert issue and an ::error annotation, so a halt can no
+      # longer look like success. Collection that stays stopped is also alerted by the Ingest Watchdog (check 14).
       - name: Trial guard
         id: guard
         env:

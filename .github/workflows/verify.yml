@@ -104,6 +104,8 @@ jobs:
         run: npm run verify:protocol-watch
       - name: verify:protocol-watch-trial-guard
         run: npm run verify:protocol-watch-trial-guard
+      - name: verify:protocol-watch-recovery
+        run: npm run verify:protocol-watch-recovery
       - name: verify:tool-collection-evidence
         run: npm run verify:tool-collection-evidence
       - name: verify:list-collectors

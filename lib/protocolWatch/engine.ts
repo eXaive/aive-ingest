@@ -105,3 +105,40 @@ export async function runWatch(opts: {
   if (fatal) throw fatal;
   return { runKey: opts.runKey, runId: began.runId, status, resumed: began.resumed, planned: sources.length, blocked, outcomes, requests: opts.http.requests, githubRateFloorHit: opts.http.githubStopped };
 }
+
+/**
+ * Run-level collection state (2026-12-21), so a partial, failed or no-op run can never be read as fresh complete
+ * collection. "Unchanged" is still fresh: every planned source was read this run and simply had no new state.
+ *   COLLECTED_COMPLETE          every planned source read this run (SUCCEEDED)                   green
+ *   COLLECTED_PARTIAL           some sources failed / unavailable / skipped (PARTIAL)            green + warning; two in a row latch the guard
+ *   COLLECTION_FAILED           nothing usable collected, or a store error (FAILED)              red (exit 1, as before)
+ *   NOOP_SLOT_ALREADY_FINISHED  this 12-hour slot already finished; nothing read, nothing new    green + notice
+ */
+export type CollectionState = 'COLLECTED_COMPLETE' | 'COLLECTED_PARTIAL' | 'COLLECTION_FAILED' | 'NOOP_SLOT_ALREADY_FINISHED';
+
+export function collectionState(r: Pick<RunReport, 'status'>): CollectionState {
+  switch (r.status) {
+    case 'SUCCEEDED': return 'COLLECTED_COMPLETE';
+    case 'PARTIAL': return 'COLLECTED_PARTIAL';
+    case 'NOOP_ALREADY_FINISHED': return 'NOOP_SLOT_ALREADY_FINISHED';
+    default: return 'COLLECTION_FAILED';
+  }
+}
+
+/** Step-summary lines and the one GitHub annotation for a finished run. Pure. */
+export function collectionReport(r: RunReport): { state: CollectionState; summary: string[]; annotation: string | null } {
+  const state = collectionState(r);
+  const problems = r.outcomes.filter((o) => o.outcome === 'FAILED' || o.outcome === 'UNAVAILABLE' || o.outcome === 'SKIPPED');
+  const changed = r.outcomes.filter((o) => o.outcome === 'SUCCESS' && o.snapshotWritten).length;
+  const read = r.outcomes.filter((o) => o.outcome === 'SUCCESS').length;
+  const summary = [`### Protocol Watch collection`, '', `- collection state: **${state}** (run ${r.runKey}, receipt ${r.status})`,
+    `- sources read this run: ${read} of ${r.planned} planned (${changed} changed state); ${r.blocked} catalogued source(s) blocked or retired, never fetched`];
+  for (const o of problems) summary.push(`- ${o.outcome}: ${o.sourceId}${o.detail ? ` (${o.detail})` : ''}`);
+  if (state === 'COLLECTED_PARTIAL') summary.push('- a second consecutive PARTIAL run halts collection (trial guard TWO_CONSECUTIVE_PARTIAL) until a person reviews it');
+  const names = problems.map((o) => `${o.sourceId} ${o.outcome}${o.detail ? ` ${o.detail}` : ''}`).join('; ');
+  const annotation = state === 'COLLECTED_PARTIAL' ? `::warning title=Protocol Watch PARTIAL (${problems.length} of ${r.planned})::${names}. Two consecutive PARTIAL runs halt collection until reviewed.`
+    : state === 'COLLECTION_FAILED' ? `::error title=Protocol Watch FAILED::${names || 'store or collector error'}`
+    : state === 'NOOP_SLOT_ALREADY_FINISHED' ? `::notice title=Protocol Watch no-op::slot ${r.runKey} already finished; nothing was collected by this run`
+    : null;
+  return { state, summary, annotation };
+}

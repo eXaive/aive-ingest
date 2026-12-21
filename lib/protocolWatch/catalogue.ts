@@ -7,14 +7,16 @@
  * re-exported from the reviewed platform catalogue is refused.
  *
  * Only gate === 'ALLOWED' sources are ever contacted. Every other gate (terms not reviewed, credentials required,
- * Phase 3, covered by an existing collector) is reported as skipped and never fetched.
+ * Phase 3, covered by an existing collector, retired because the target was removed upstream) is reported as blocked
+ * and never fetched.
  */
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type WatchMethod = 'GITHUB_REPOSITORY' | 'GITHUB_FILE' | 'IETF_DRAFT' | 'REGISTRY_API' | 'DOCUMENT';
-export type AutomationGate = 'ALLOWED' | 'BLOCKED_TERMS_NOT_REVIEWED' | 'BLOCKED_CREDENTIALS_REQUIRED' | 'COVERED_BY_EXISTING_COLLECTOR' | 'BLOCKED_PHASE3';
+/** RETIRED_UPSTREAM_REMOVED (2026-12-21): the target was removed upstream; kept for provenance, never fetched. */
+export type AutomationGate = 'ALLOWED' | 'BLOCKED_TERMS_NOT_REVIEWED' | 'BLOCKED_CREDENTIALS_REQUIRED' | 'COVERED_BY_EXISTING_COLLECTOR' | 'BLOCKED_PHASE3' | 'RETIRED_UPSTREAM_REMOVED';
 export interface CatalogueSource { sourceId: string; protocolId: string; method: WatchMethod; target: string; gate: AutomationGate; freshnessHours: number }
 export interface WatchCatalogue { schema: 'aive.protocol-watch-sources.v1'; reviewedOn: string; version: string; sources: CatalogueSource[] }
 
@@ -25,7 +27,7 @@ export const CATALOGUE_PATH = join(__dirname, '..', '..', 'config', 'protocol-wa
  */
 export const AUTOMATABLE_METHODS: ReadonlySet<WatchMethod> = new Set(['GITHUB_REPOSITORY', 'GITHUB_FILE', 'IETF_DRAFT']);
 const METHODS = new Set<WatchMethod>(['GITHUB_REPOSITORY', 'GITHUB_FILE', 'IETF_DRAFT', 'REGISTRY_API', 'DOCUMENT']);
-const GATES = new Set<AutomationGate>(['ALLOWED', 'BLOCKED_TERMS_NOT_REVIEWED', 'BLOCKED_CREDENTIALS_REQUIRED', 'COVERED_BY_EXISTING_COLLECTOR', 'BLOCKED_PHASE3']);
+const GATES = new Set<AutomationGate>(['ALLOWED', 'BLOCKED_TERMS_NOT_REVIEWED', 'BLOCKED_CREDENTIALS_REQUIRED', 'COVERED_BY_EXISTING_COLLECTOR', 'BLOCKED_PHASE3', 'RETIRED_UPSTREAM_REMOVED']);
 const GH_REPO = /^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/;
 const IETF_DRAFT = /^draft-[a-z0-9-]{3,120}$/;
 /** owner/repo:path — one named file in an allowlisted repository (GITHUB_FILE, Phase 6C). */

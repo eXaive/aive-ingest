@@ -10,11 +10,13 @@
  *
  * Fetches ONLY the reviewed catalogue's ALLOWED GitHub repositories and IETF drafts (config/protocol-watch-sources
  * .v1.json): no registries, no documents, no Agent Cards, no x402 endpoints, no crawling. Exits non-zero when the run
- * FAILED, so a red run is the alert; PARTIAL (some sources failed or skipped) exits 0 and is visible in the receipt.
+ * FAILED, so a red run is the alert; PARTIAL (some sources failed or skipped) exits 0 and is visible in the receipt, the
+ * step summary and a ::warning annotation naming the sources (collectionReport() in engine.ts, 2026-12-21).
  */
 import { loadCatalogue } from '../lib/protocolWatch/catalogue';
 import { WatchHttp } from '../lib/protocolWatch/http';
-import { manualRunKey, runWatch, scheduleSlotKey } from '../lib/protocolWatch/engine';
+import { appendFileSync } from 'node:fs';
+import { collectionReport, manualRunKey, runWatch, scheduleSlotKey } from '../lib/protocolWatch/engine';
 import { MemoryWatchStore, PgWatchStore, type WatchStore } from '../lib/protocolWatch/store';
 
 async function main(): Promise<number> {
@@ -41,6 +43,10 @@ async function main(): Promise<number> {
     const report = await runWatch({ catalogue, store, http: new WatchHttp(), runKey, trigger, log: (l) => console.log(`[protocol-watch] ${l}`) });
     const by = (k: string) => report.outcomes.filter((o) => o.outcome === k).length;
     console.log(`[protocol-watch] ${report.status} · planned ${report.planned} · blocked (not fetched) ${report.blocked} · success ${by('SUCCESS')} · failed ${by('FAILED')} · unavailable ${by('UNAVAILABLE')} · skipped ${by('SKIPPED')} · already done ${by('ALREADY_DONE')} · requests ${report.requests}${report.githubRateFloorHit ? ' · GitHub rate floor reached' : ''}`);
+    const cr = collectionReport(report);
+    console.log(`[protocol-watch] collection state ${cr.state}`);
+    if (cr.annotation) console.log(cr.annotation);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, cr.summary.join('\n') + '\n');
     if (mode === 'dry-run' && store instanceof MemoryWatchStore) {
       for (const o of store.observations.values()) console.log(`[protocol-watch] observation ${o.kind} · ${o.subjectId} · ${o.title}${o.sourcePublishedAt ? ` · source date ${o.sourcePublishedAt}` : ''}`);
       console.log('[protocol-watch] dry run: nothing was written anywhere');

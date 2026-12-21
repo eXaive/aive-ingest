@@ -7,7 +7,7 @@
       "protocolId": "mpp",
       "method": "GITHUB_FILE",
       "target": "tempoxyz/mpp:schemas/mpp-proxy.json",
-      "gate": "ALLOWED",
+      "gate": "RETIRED_UPSTREAM_REMOVED",
       "freshnessHours": 168
     },
     {
@@ -275,5 +275,5 @@
       "freshnessHours": 48
     }
   ],
-  "version": "c0e86da8ab1ce731ba1f31eec30bbd0833a42cd9b52f3280a3871ceef8e29cf3"
+  "version": "74062e96c0355ed55282747e32608efd5ac9585b0017dba984e5797c67a929ec"
 }
