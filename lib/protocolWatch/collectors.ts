@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import type { CatalogueSource } from './catalogue';
 import type { WatchHttp } from './http';
+import { captureReleaseNotes, detailFits, loadRightsDecisions, type ReleaseNotesRightsDecision } from './releaseNotes';
 
 export type ObservationKind = 'REPOSITORY_STATE' | 'RELEASE_PUBLISHED' | 'TAG_CREATED' | 'DRAFT_REVISION' | 'REPOSITORY_ARCHIVED' | 'REPOSITORY_RELOCATED';
 export interface Observation { observationId: string; kind: ObservationKind; title: string; url: string | null; sourcePublishedAt: string | null; detail: Record<string, unknown> }
@@ -21,6 +22,14 @@ export type CollectResult =
   | { outcome: 'UNAVAILABLE'; httpStatus: number; errorCode: string };
 
 const MAX_RELEASES = 10;
+/**
+ * Per-repository release window (AP-1 completeness fix, 2026-12-23). agntcy/slim publishes its monorepo crates in
+ * bursts of up to 18 releases at once, so a 10-release window missed 50 of its 70 releases since 2026-11-06 (releases
+ * older than the newest 10 at run time were never seen). 30 covers a burst between two 12-hour runs at about 140 KB per
+ * response. Not raised globally: modelcontextprotocol/registry is already about 685 KB at 10 (the cap is 1 MB).
+ */
+const RELEASE_WINDOW_OVERRIDES: Readonly<Record<string, number>> = { 'agntcy/slim': 30 };
+export const releaseWindowFor = (target: string) => RELEASE_WINDOW_OVERRIDES[target] ?? MAX_RELEASES;
 const MAX_TAGS = 20;
 
 export function stableStringify(v: unknown): string {
@@ -43,19 +52,22 @@ function githubHeaders(): Record<string, string> {
 }
 
 interface GhRepo { full_name?: string; html_url?: string; archived?: boolean; disabled?: boolean; default_branch?: string; license?: { spdx_id?: string } | null; visibility?: string }
-interface GhRelease { id?: number; tag_name?: string; name?: string | null; html_url?: string; draft?: boolean; prerelease?: boolean; published_at?: string | null }
+interface GhRelease { id?: number; tag_name?: string; name?: string | null; html_url?: string; draft?: boolean; prerelease?: boolean; published_at?: string | null; body?: string | null }
 interface GhTag { name?: string }
 
-export async function collectGithub(source: CatalogueSource, http: WatchHttp, previous: Record<string, unknown> | null): Promise<CollectResult> {
+/** opts are for tests; in production decisions come from config/release-notes-rights-decisions.json and the clock is real. */
+export async function collectGithub(source: CatalogueSource, http: WatchHttp, previous: Record<string, unknown> | null, opts: { decisions?: ReadonlyMap<string, ReleaseNotesRightsDecision>; now?: () => string } = {}): Promise<CollectResult> {
+  const window = releaseWindowFor(source.target);
   const base = `https://api.github.com/repos/${source.target}`;
   const repo = await http.getJson<GhRepo>(base, githubHeaders());
   if (!repo.body) return { outcome: 'UNAVAILABLE', httpStatus: repo.status, errorCode: `HTTP_${repo.status}` };
-  const rel = await http.getJson<GhRelease[]>(`${base}/releases?per_page=${MAX_RELEASES}`, githubHeaders());
+  const rel = await http.getJson<GhRelease[]>(`${base}/releases?per_page=${window}`, githubHeaders());
+  const retrievedAt = (opts.now ?? (() => new Date().toISOString()))();
   const tags = await http.getJson<GhTag[]>(`${base}/tags?per_page=${MAX_TAGS}`, githubHeaders());
   const releases = (Array.isArray(rel.body) ? rel.body : [])
     .filter((r) => r && r.draft !== true && typeof r.tag_name === 'string' && typeof r.id === 'number')
-    .slice(0, MAX_RELEASES)
-    .map((r) => ({ id: r.id!, tag: r.tag_name!.slice(0, 200), name: clip(r.name, 200), prerelease: r.prerelease === true, publishedAt: isoOrNull(r.published_at), url: httpsOrNull(r.html_url) }));
+    .slice(0, window)
+    .map((r) => ({ id: r.id!, tag: r.tag_name!.slice(0, 200), name: clip(r.name, 200), prerelease: r.prerelease === true, publishedAt: isoOrNull(r.published_at), url: httpsOrNull(r.html_url), body: typeof r.body === 'string' ? r.body : null }));
   const tagNames = (Array.isArray(tags.body) ? tags.body : []).map((t) => (typeof t?.name === 'string' ? t.name.slice(0, 200) : null)).filter((t): t is string => !!t).slice(0, MAX_TAGS);
   const state = {
     kind: 'github_repository',
@@ -71,11 +83,17 @@ export async function collectGithub(source: CatalogueSource, http: WatchHttp, pr
   const prevReleases = new Set(Array.isArray(previous?.releases) ? (previous!.releases as { id: number }[]).map((r) => r.id) : []);
   const prevTags = new Set(Array.isArray(previous?.tags) ? (previous!.tags as string[]) : []);
   const releaseTags = new Set(releases.map((r) => r.tag));
-  const newReleases = previous ? releases.filter((r) => !prevReleases.has(r.id)) : releases.slice(0, 1);
+  // A release absent from the previous window is NEW only if it is not older than that window's oldest release: when a
+  // window widens (RELEASE_WINDOW_OVERRIDES) the older releases now visible were published before the previous run and
+  // are history, not news (and capturing their text would be an unapproved backfill). Undated releases keep the old rule.
+  const prevDates = (Array.isArray(previous?.releases) ? (previous!.releases as { publishedAt?: string | null }[]) : []).map((r) => r.publishedAt).filter((d): d is string => typeof d === 'string');
+  const prevOldest = prevDates.length ? prevDates.reduce((a, b) => (a < b ? a : b)) : null;
+  const newReleases = previous ? releases.filter((r) => !prevReleases.has(r.id) && !(prevOldest && r.publishedAt && r.publishedAt < prevOldest)) : releases.slice(0, 1);
+  const decisions = opts.decisions ?? loadRightsDecisions();
   for (const r of newReleases) {
     observations.push({
       observationId: obsId(source.sourceId, 'RELEASE_PUBLISHED', String(r.id)), kind: 'RELEASE_PUBLISHED', title: (r.name ?? r.tag).slice(0, 300),
-      url: r.url, sourcePublishedAt: r.publishedAt, detail: { tag: r.tag, prerelease: r.prerelease, baseline: !previous },
+      url: r.url, sourcePublishedAt: r.publishedAt, detail: releaseDetail(source, r, !previous, retrievedAt, decisions),
     });
   }
   if (previous) {
@@ -90,6 +108,15 @@ export async function collectGithub(source: CatalogueSource, http: WatchHttp, pr
     }
   }
   return { outcome: 'SUCCESS', state, stateHash: hashState(state), observations, httpStatus: repo.status };
+}
+
+/** Observation detail for a new release, with the owner-approved release-note excerpt when (and only when) authorized. */
+function releaseDetail(source: CatalogueSource, r: { id: number; tag: string; prerelease: boolean; body: string | null }, baseline: boolean, retrievedAt: string, decisions: ReadonlyMap<string, ReleaseNotesRightsDecision>): Record<string, unknown> {
+  const detail: Record<string, unknown> = { tag: r.tag, prerelease: r.prerelease, baseline };
+  const notes = captureReleaseNotes({ sourceId: source.sourceId, target: source.target, releaseId: r.id, tag: r.tag, body: r.body, retrievedAt, decisions });
+  if (!notes) return detail;
+  const withNotes = { ...detail, releaseNotes: notes };
+  return detailFits(withNotes) ? withNotes : { ...detail, releaseNotesSkipped: 'DETAIL_CEILING' };
 }
 
 interface IetfDoc { name?: string; rev?: string; title?: string; time?: string; expires?: string; abstract?: string }

@@ -1,0 +1,30 @@
+{
+  "schema": "aive.release_notes.rights_decisions.v2",
+  "_comment": "Owner rights decisions for Protocol Watch release-note capture (lib/protocolWatch/releaseNotes.ts). Only status APPROVED, in date, with COLLECT and RETAIN granted authorizes capture. Grants cover COLLECT, RETAIN and INTERNAL_ANALYSIS of release text only; commercial redistribution, public datasets and model training are NOT granted and are not expressible here. WebMCP is deferred and deliberately has no entry (assessment: aive-platform docs/intel/ap1-release-content-review-20261223.md section 8.3). expiresOn ends the 14-day trial; set it to (first scheduled run after release) + 14 days at push time if the release date moves.",
+  "decisions": [
+    {
+      "sourceId": "github:ag-ui-protocol/ag-ui",
+      "status": "APPROVED",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-23",
+      "expiresOn": "2027-01-06",
+      "approvalRef": "Owner approval 'AP-1 and AP-3 — Owner approval', 2026-12-23 (14-day internal release-content trial)",
+      "basisUrl": "https://github.com/ag-ui-protocol/ag-ui/blob/main/docs/LICENSE",
+      "answers": "Q1 yes: docs/LICENSE is an MIT grant covering documentation files; repository LICENSE is MIT. Q2 bot-published (github-actions) from maintainer-curated package changelogs committed in the repository (e.g. integrations/langgraph/typescript/CHANGELOG.md). Q3 no restriction found (CONTRIBUTING.md: process only; no CLA or trademark clause). Q4 yes: internal excerpt <= 6,000 bytes with hashes, claim-supporting spans only, attribution retained; about 6 in 30 bodies exceed 6,000 bytes and are truncated with a full-body hash.",
+      "attribution": "AG-UI (ag-ui-protocol/ag-ui), Copyright (c) 2025 Tawkit Inc. and Markus Ecker; MIT License",
+      "grants": { "COLLECT": true, "RETAIN": true, "INTERNAL_ANALYSIS": true }
+    },
+    {
+      "sourceId": "github:agntcy/slim",
+      "status": "APPROVED",
+      "decidedBy": "owner",
+      "decidedOn": "2026-12-23",
+      "expiresOn": "2027-01-06",
+      "approvalRef": "Owner approval 'AP-1 and AP-3 — Owner approval', 2026-12-23 (14-day internal release-content trial)",
+      "basisUrl": "https://github.com/agntcy/slim/blob/main/LICENSE.md",
+      "answers": "Q1 no separate documentation licence; repository is Apache-2.0 (LICENSE.md). Q2 bot-generated (agntcy-automation, release-plz style) from conventional-commit subjects; the same text is committed in per-crate CHANGELOG.md files; contributors sign off under the DCO (CONTRIBUTING.md). Q3 no restriction found in CONTRIBUTING.md or agntcy/governance README/OPERATING_MODEL (CHARTER.pdf not reviewed). Q4 yes: bodies are 43 to 1,027 bytes, none truncated; internal excerpt with hashes, claim-supporting spans only, attribution retained.",
+      "attribution": "SLIM (agntcy/slim), Copyright AGNTCY Contributors; Apache License 2.0",
+      "grants": { "COLLECT": true, "RETAIN": true, "INTERNAL_ANALYSIS": true }
+    }
+  ]
+}

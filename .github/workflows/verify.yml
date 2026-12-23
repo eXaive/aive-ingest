@@ -102,6 +102,8 @@ jobs:
         run: npm run verify:connection-topology
       - name: verify:protocol-watch
         run: npm run verify:protocol-watch
+      - name: verify:protocol-watch-release-notes
+        run: npm run verify:protocol-watch-release-notes
       - name: verify:protocol-watch-trial-guard
         run: npm run verify:protocol-watch-trial-guard
       - name: verify:protocol-watch-recovery
